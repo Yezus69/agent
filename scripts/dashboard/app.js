@@ -299,12 +299,20 @@ function research(){
   const next=r.checking?'Review in progress':r.next?'Next review · '+date(r.next):'No further reviews scheduled';
   text('researchTime',next);
   text('runningCount',active.length?active.length+' running':'No workers running');
+  const study=$('independent');
+  study.hidden=!state.independent;
+  if(state.independent){
+    const [title,summary]=state.independent.split(/\n\n+/);
+    study.replaceChildren(el('span','eyebrow','New experiment · Blank start'),
+      el('strong','',plain(title).replace(/^#+ /,'')),el('span','',plain(summary)),el('span','link','Results & video ↗'));
+    study.onclick=()=>article('Independent self-play',state.independent);
+  }
 
   const stats=[['Practice starts',data?.starts?.toLocaleString()],['Hours of play',data?.hours.toFixed(1)],['Sixth-star candidates',data?.candidates]];
   $('studyStats').replaceChildren(...stats.map(([key,value])=>{
     const item=el('div');item.append(el('strong','',value??'—'),el('span','',key));return item;
   }));
-  text('studyNote',data?'Training only · '+data.batches+' batches · Last recorded '+date(data.time):'Waiting for the field report');
+  text('studyNote',data?'Recovery study · Training only · '+data.batches+' batches · '+date(data.time,true):'Waiting for the field report');
   const c=r.comparison;
   $('comparison').hidden=!c;
   if(c){

@@ -33,7 +33,7 @@ def trial_seeds(seed, count):
     return np.asarray([body_seed(seed, i, False) for i in range(count)])
 
 
-def matched_play(sims, seeds, gpus, names, pads):
+def matched_play(sims, seeds, gpus, names, pads, *, streaming_start=False, trace=None):
     """Fresh processes for training interventions, including repeated seeds."""
     from couch.adapter.fleet import Fleet
     from couch.adapter.sm64 import BUTTONS as native
@@ -42,11 +42,19 @@ def matched_play(sims, seeds, gpus, names, pads):
     full = np.zeros((len(seeds), len(native)+1), dtype=np.int64)
     env = Fleet(len(seeds), sims, None, gpus=gpus, legacy_boot=False, seeds=seeds)
     try:
+        if trace is not None:
+            trace(env.sims)
+        if streaming_start:
+            # RtGame applies the neutral ARM packet before its first observation.
+            for sim in env.sims:
+                sim._send(0, 0, 0, 1)
         for batch in pads.transpose(1, 0, 2):
             yield env.recv()
             full[:, 0] = batch[:, 0]
             full[:, cols] = 2 * batch[:, 1:]
             env.send(full)
+        if trace is not None:
+            env.recv()  # Drain the final ACTFRAME without issuing another request.
     finally:
         env.close()
 

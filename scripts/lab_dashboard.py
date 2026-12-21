@@ -627,6 +627,7 @@ def snapshot(which=None):
             id="research",
             current=True,
             research=research,
+            independent=public(read(LAB / "briefing/independent.md", 7000)),
             briefing=briefing(),
             media=[],
             program=public(read(LAB / "program.md", 8000)),
