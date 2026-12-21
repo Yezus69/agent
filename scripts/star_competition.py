@@ -91,6 +91,10 @@ def prompt(r, name, jobs, repeat=False):
         pieces.append(job["question"])
     if kind != "audit":
         pieces += [program.excerpt(d / "decision.md", 4000), program.excerpt(d / "baseline.md", 32000)]
+        if evidence := program.excerpt(d / "lead/teacher/handoff.md", 4600):
+            pieces.append(f"Training evidence only, round-{r:04}/lead/teacher/handoff.md\n{evidence}")
+        elif r == 7 and kind in {"selection", "integrate"}:
+            pieces.append(program.excerpt(d / "lead/reasoning.md", 4000))
         if kind != "proposal":
             pieces.append(program.excerpt(d / "lead" / f"{name}.md", 3200))
         if kind == "build":
@@ -113,7 +117,6 @@ def prompt(r, name, jobs, repeat=False):
             else:
                 pieces.append(f"{key} supplied no verified result. Treat it as unknown.")
         if kind in {"selection", "integrate"}:
-            pieces.append(program.excerpt(d / "lead/reasoning.md", 4000))
             pieces.append(
                 "Separate individual results from gains due to collaboration. Before a live comparison, "
                 "identify the strongest eligible standalone approach and the peer change under test. "
@@ -199,6 +202,7 @@ Use python -m from your workspace. The shell sets the allocated GPU. Never overr
                     "A game batch has already started. No further launches. Reconstruct the report only, flag all "
                     "missing or invalid runs."
                 )
+    pieces.append(program.TEACHING)
     return "\n\n".join(filter(None, pieces))
 
 

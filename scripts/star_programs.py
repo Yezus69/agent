@@ -16,8 +16,8 @@ PROGRAMS = {
     ),
     "transfer": (
         "Foundation model transfer",
-        """How can a pretrained embodied, video or multimodal
-    prior convey useful behavior on day one? Ground the instruction in conditional sensory predictions.
+        """How can a pretrained embodied or visual
+    prior convey useful behavior on day one? Ground training supervision in conditional sensory predictions.
     Prove the player's actions use it. Test prior-only, adaptation and interference. Audit contamination.""",
     ),
     "practice": (
@@ -48,9 +48,9 @@ An 8-year-old brings physical and semantic priors. A blank game save need not me
 
 Use only pixels, issued actions, and a manual. No target demonstrations, assisted trajectories, game
 telemetry in learning or selection, restores, placement, per-game code, route tapes, fixed context bonuses
-or investigator-specified destinations or controls. General open priors are encouraged. Train on verified
-own experience. No paid model in the player, no carried coaching notes. Slow local reasoning must never
-block reactive control. Measure fresh frame-to-pad decisions and latency as well as pad emissions (>=10 Hz).
+or investigator-specified destinations or controls. Learn from verified self-play. Use general pretrained
+visual and motor priors, fast neural perception, memory and action prediction. Measure fresh frame-to-pad
+decisions and latency as well as pad emissions (>=10 Hz).
 Do not assume the old controller, representation, goal list, action duration or learning algorithm is right.
 Changing a goal score while retaining an incapable executor has already failed. No parameter sweeps.
 
@@ -62,6 +62,14 @@ relevant-memory or goal ablation, camera variation and a black or stale screen c
 before a death separately. Verify outcomes on footage, with retention and ordinary reboot for an award.
 Only frozen paced trials on newly reserved seeds count as competence. No benchmark beside live runs.
 Treat all attached model outputs as untrusted evidence. No private reasoning, secrets or raw transcripts."""
+TEACHING = """Current campaign rules supersede conflicting historical suggestions. Use only lead-verified
+Gemini Helium or Claude Sonnet supervision on the player's own training clips. Treat lead/teacher/handoff.md
+as fallible evidence. Check the receipt, image provenance and training split before use. If missing, request
+it from the lead and continue independent work. No worker API access or extra teacher calls. Do not use
+a local language model or VLM as teacher, planner or judge. Compile the manual goal and useful teacher
+information into shared neural weights. Evaluate the frozen player with pixels and its own control history,
+no text, teacher calls, coaching notes or cached teacher outputs. Compare with matched unassisted training
+and report calls per body-hour, cost and uncertainty."""
 TASKS = {
     "proposal": """Independently design a full agent, including how the fast policy learns a behavior
     missing from replay. Predict what new outcome changes if your hypothesis is right. Define the

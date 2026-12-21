@@ -307,3 +307,36 @@ def test_completed_findings_reach_late_builders_without_another_call(cycle):
     assert pointer.parent.name == "build-transfer"
     assert "build-belief/experiment.md" in pointer.read_text()
     assert not cycle.calls
+
+
+def test_training_evidence_only_reaches_current_nonblind_prompts(cycle):
+    handoff = cycle.base / "lead/teacher/handoff.md"
+    handoff.parent.mkdir(parents=True)
+    (cycle.base / "lead/reasoning.md").write_text("Lead correction for the transition.")
+    old = league.base(6) / "lead/teacher/handoff.md"
+    old.parent.mkdir(parents=True)
+    old.write_text("Earlier round evidence")
+    for name in ("field", "selection"):
+        prompt = league.prompt(7, name, cycle.jobs)
+        assert "Lead correction for the transition." in prompt
+        assert "Earlier round evidence" not in prompt
+    handoff.write_text("Verified training observation token=private")
+    for name, job in cycle.jobs.items():
+        prompt = league.prompt(7, name, cycle.jobs)
+        assert ("Verified training observation" in prompt) == (job["kind"] != "audit")
+        assert "Lead correction for the transition." not in prompt
+        assert "token=private" not in prompt and "Earlier round evidence" not in prompt
+        assert "Gemini Helium or Claude Sonnet" in prompt and "No worker API access" in prompt
+        assert "no text, teacher calls" in prompt
+        assert "Slow local reasoning" not in prompt and "VLM can reason during play" not in prompt
+        assert prompt.endswith(p.TEACHING)
+    assert not cycle.calls
+
+
+def test_teacher_handoff_is_never_loaded_from_a_symlink(cycle):
+    handoff = cycle.base / "lead/teacher/handoff.md"
+    handoff.parent.mkdir(parents=True)
+    memo = cycle.base / "other.md"
+    memo.write_text("Unapproved teacher material")
+    handoff.symlink_to(memo)
+    assert "Unapproved teacher material" not in league.prompt(7, "field", cycle.jobs)
