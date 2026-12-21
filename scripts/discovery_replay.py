@@ -28,7 +28,7 @@ def verified_frames(batch):
         raise ValueError("recording changed")
     with np.load(batch / "actions.npz") as a:
         seeds = a["seeds"].tolist()
-    if len(set(seeds)) != len(rgb) or len(seeds) != len(rgb):
+    if len(seeds) != len(rgb):
         raise ValueError("invalid seed manifest")
     return rgb, seeds
 
@@ -57,7 +57,7 @@ def fit(history, batch, out, device):
     from scripts.prepare_effects import PRACTICE
 
     rgb, seeds = verified_frames(batch)
-    if set(seeds) != set(PRACTICE[:8]):
+    if sorted(seeds) != sorted(PRACTICE[:8]):
         raise ValueError("expected only the eight discovery starts")
     archive = []
     for name in TRAIN_ARCHIVES:

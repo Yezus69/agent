@@ -242,6 +242,13 @@ def record(title, body, model="Workstation"):
     cycle.save(d / f"{time.time_ns()}.json", dict(title=title, body=dash.public(body), time=time.time(), model=model))
 
 
+def lead_observations(r):
+    path = folder(r, "field").parent / "lead/debrief.md"
+    if path.resolve() != path or not path.is_file():
+        return ""
+    return dash.public(dash.read(path, 1800))
+
+
 def snapshot():
     ids = rounds()
     if not ids or not (BASE / "enabled").is_file() or BASE.resolve() != BASE:
@@ -275,6 +282,8 @@ def snapshot():
         "waiting": "Between experiments",
     }
     decision = dash.read(BASE / f"round-{r:04}" / "decision.md", 4800) or dash.read(BASE / "plan.md", 4800)
+    if observations := lead_observations(r):
+        decision = observations + "\n\n### Original assignment\n" + decision
     warnings = [
         pause if isinstance(pause, str) else "",
         state.get("error"),

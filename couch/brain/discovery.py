@@ -96,3 +96,41 @@ class SituationMemory(torch.nn.Module):
     @torch.no_grad()
     def forward(self, frames):
         return recognition(frames, self.witnesses, self.archive)
+
+
+def bracket_change(margins, available):
+    """Bracket a visual boundary even if control was interrupted.
+
+    A negative margin indicates an old situation, a positive margin a new one.
+    Locate the split with the strongest evidence for that ordering. The gap
+    can include a reset. Never assign a motor action or success to this pair.
+    """
+    if margins.ndim != 1 or available.shape != margins.shape or available.dtype != torch.bool:
+        raise ValueError("expected one series and its observation availability mask")
+    if not margins.isfinite().all():
+        raise ValueError("non-finite boundary evidence")
+    seen = torch.where(available)[0]
+    if len(seen) < 2:
+        return None
+    prefix = margins[seen].double().cumsum(0)
+    split = int(prefix.argmin())
+    if prefix[split] >= 0 or prefix[-1] <= prefix[split]:
+        return None
+    return int(seen[split]), int(seen[split + 1])
+
+
+@torch.no_grad()
+def discover_predecessors(frames, archive, available):
+    """Return observation hypotheses, keeping the gap out of the action-effect learner."""
+    if available.shape != frames.shape[:2] or available.dtype != torch.bool:
+        raise ValueError("one availability mask per episode required")
+    onset, span, gain = recurring_change(frames, archive)
+    for i in torch.where(gain > 0)[0].tolist():
+        a, w = int(onset[i]), int(span[i])
+        # Find the entrance using the disjoint later half as evidence of arrival.
+        # Include one earlier interval so the raw proposal can start too late.
+        start, stop = a - w, a + w // 2
+        scores = recognition(frames[i, start:stop], frames[i, stop : a + w], archive)
+        pair = bracket_change(scores, available[i, start:stop])
+        if pair is not None:
+            yield i, start + pair[0], start + pair[1]

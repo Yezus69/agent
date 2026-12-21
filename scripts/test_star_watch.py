@@ -240,3 +240,13 @@ def test_pending_role_waits_for_its_workspace_without_restarting_others(board):
     watch.check()
     assert board.starts == [(1, "world"), (2, "field"), (2, "world")]
     board.review.assert_not_called()
+
+
+def test_review_includes_current_lead_evidence_only(board):
+    for number in [1, 2]:
+        lead = lab.folder(number, "field").parent / "lead"
+        lead.mkdir(parents=True)
+        (lead / "debrief.md").write_text(f"Findings for {number}. token=samplecredential")
+    note = watch.facts(2, {}, board.metrics)
+    assert "Findings for 2." in note
+    assert "Findings for 1." not in note and "samplecredential" not in note

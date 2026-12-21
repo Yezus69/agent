@@ -54,3 +54,15 @@ def test_isolated_training_inputs(tmp_path, monkeypatch):
     assert clean / "probe0/inputs.npy" in grants and clean / "brain.pt" in grants
     assert not any((clean / "paced").is_relative_to(p) for p in grants)
     assert not any((repo / "runs/lab/situated").is_relative_to(p) for p in grants)
+
+
+def test_current_observations_precede_the_assignment_and_ignore_links(campaign):
+    lead = lab.folder(1, "field").parent / "lead"
+    lead.mkdir(parents=True)
+    report = lead / "debrief.md"
+    report.write_text("Access was unchanged.")
+    text = lab.snapshot()["decision"]
+    assert text.startswith("Access was unchanged.") and "Explore the first opportunity" in text
+    report.rename(campaign / "elsewhere.md")
+    report.symlink_to(campaign / "elsewhere.md")
+    assert lab.snapshot()["decision"] == "Explore the first opportunity"

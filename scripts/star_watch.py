@@ -97,6 +97,8 @@ def facts(r, rows, metrics):
     parts = [GUIDE, json.dumps(metrics)]
     for previous in range(max(1, r - 2), r + 1):
         parts.append(lab.dash.read(lab.folder(previous, "field").parent / "decision.md", 2600))
+    if observations := lab.lead_observations(r):
+        parts.append("Independent observations for this round\n" + observations)
     for role, row in rows.items():
         if row["status"] != "finished":
             parts.append(f"ROUND {r} {role} incomplete. No usable handoff.")

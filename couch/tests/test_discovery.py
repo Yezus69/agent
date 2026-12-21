@@ -1,7 +1,14 @@
 import pytest
 import torch
 
-from couch.brain.discovery import SituationMemory, discoveries, recognition, recurring_change
+from couch.brain.discovery import (
+    SituationMemory,
+    bracket_change,
+    discover_predecessors,
+    discoveries,
+    recognition,
+    recurring_change,
+)
 
 
 def test_change_is_recurrent_across_time_and_absent_from_history():
@@ -42,3 +49,23 @@ def test_never_copy_commands_or_source_references():
     x.zero_()
     bank.zero_()
     assert torch.allclose(memory(torch.eye(2)), torch.tensor([-1.0, 1.0]))
+
+
+def test_gap_proposes_an_observation_pair_without_attributing_an_action():
+    before, after, interruption = torch.eye(3)
+    x = torch.stack([before] * 7 + [interruption] * 2 + [after] * 7)[None]
+    visible = torch.ones((1, 16), dtype=torch.bool)
+    visible[:, 7:9] = False
+    assert list(discover_predecessors(x, before[None], visible)) == [(0, 6, 9)]
+    visible[:, :9] = False
+    assert not list(discover_predecessors(x, before[None], visible))
+
+
+def test_no_boundary_without_evidence_in_both_directions():
+    ok = torch.ones(5, dtype=torch.bool)
+    for m in [torch.zeros(5), torch.ones(5), -torch.ones(5), torch.tensor([1.0, 1.0, 1.0, -1.0, -1.0])]:
+        assert bracket_change(m, ok) is None
+    # An early noisy match should not preempt the subsequent sustained transition.
+    assert bracket_change(torch.tensor([-1.0, 0.2, -1.0, 0.7, 0.8]), ok) == (2, 3)
+    with pytest.raises(ValueError):
+        bracket_change(torch.ones(5), ok.float())
