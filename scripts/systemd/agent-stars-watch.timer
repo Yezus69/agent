@@ -1,0 +1,11 @@
+[Unit]
+Description=Check blank-save study handoffs locally and resume when evidence is ready
+
+[Timer]
+OnActiveSec=10s
+OnUnitInactiveSec=2min
+AccuracySec=5s
+Unit=agent-stars-watch.service
+
+[Install]
+WantedBy=timers.target

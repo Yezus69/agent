@@ -291,8 +291,116 @@ function comparisonInfo(c){
     check&&'[See the final 30 readings](briefing/Study 3B - last 30 coin and star readings.png) · [Watch the attempt at 2×](briefing/Study 3B - the missed three coins.mp4)'
   ].filter(Boolean).join('\n\n'));
 }
+const campaignLabel={
+  running:'Running',finished:'Finished',paused:'Paused',waiting:'Waiting','check needed':'Check needed'
+};
+function campaignTag(value){
+  const style={running:'running',finished:'completed','check needed':'failed'}[value]||'';
+  return el('span','tag '+style,campaignLabel[value]||value||'Unknown');
+}
+function campaignInfo(t){
+  const root=popup(t.title);
+  root.append(el('p','muted',[t.model,'Round '+t.round,campaignLabel[t.status],t.last&&date(t.last,true)].filter(Boolean).join(' · ')),
+    el('p','small',t.commands+' commands completed · '+t.images+' image checks'));
+  for(const [title,body] of [['Question',t.question],['Latest update',t.update],['Findings',t.finding],['Request to the team',t.request]]){
+    if(!body)continue;
+    root.append(el('h3','',title));
+    paragraph(root,body);
+  }
+}
+function campaignMember(t,compact=false){
+  const row=btn(compact?'doc teamEntry':'panel campaignMember','',()=>campaignInfo(t));
+  const stamp=[t.model,'Round '+t.round,t.last&&since(t.last)].filter(Boolean).join(' · ');
+  const title=el('strong','',t.title);
+  if(compact){
+    const name=el('div');
+    name.append(title,el('span','by',stamp));
+    row.append(name,campaignTag(t.status));
+    return row;
+  }
+  const head=el('div','identity');
+  head.append(title,campaignTag(t.status));
+  row.append(head,el('span','by',stamp));
+  if(t.question)row.append(el('p','task',excerpt(t.question,180)));
+  const message=t.finding||t.update;
+  row.append(el('p','latest',message?excerpt(message,190):'Awaiting the first update.'));
+  const foot=el('div','identity');
+  foot.append(label(t.commands+' commands · '+t.images+' image checks'),el('span','link',t.request?'Read request ↗':'Details ↗'));
+  row.append(foot);
+  return row;
+}
+function campaignClips(names){
+  const files=state.briefing;
+  const clips=names.map(name=>files.find(m=>m.name===name)||files.find(m=>m.name.endsWith('/'+name))).filter(Boolean);
+  const featured=clips.find(m=>m.video)||clips[0];
+  if(!featured){
+    $('campaignMedia').replaceChildren(label(names.length?'Waiting for the recording to publish.':'No campaign footage published yet.'));
+    return;
+  }
+  const play=btn('link',featured.video?'▶ Watch gameplay':'View gameplay ↗',()=>{
+    const i=state.briefing.findIndex(m=>m.id===featured.id);
+    if(i>=0)openBriefing(i);
+  });
+  const more=btn('link','All footage ↗',()=>{changeTab('evidence');$('studyMedia').scrollIntoView({block:'center'})});
+  $('campaignMedia').replaceChildren(play,label(featured.name.replace(/\.[^.]+$/,'')),more);
+}
+function campaign(c){
+  const past=$('pastResearch'),summary=past.querySelector('summary');
+  $('campaign').hidden=!c;
+  if(summary.hidden===Boolean(c)){
+    summary.hidden=!c;
+    past.open=!c;
+  }
+  $('campaignRecords').replaceChildren();
+  if(!c)return;
+  text('campaignRound','Round '+c.round);
+  text('campaignTitle',c.name);
+  text('campaignPurpose',c.purpose);
+  text('campaignPhase',c.phase||'Current experiment');
+  $('campaignState').replaceChildren(campaignTag(c.status));
+  const counts=[['Saved stars',c.verifiedStars??'Pending'],['Candidates',c.candidateStars??'Pending'],
+    ['Starts',c.starts.toLocaleString()],['Play hours',c.hours.toFixed(1)]];
+  $('campaignStats').replaceChildren(...counts.map(([title,value])=>{
+    const item=el('div');
+    item.append(el('dt','',title),el('dd',value==='Pending'?'pending':'',value));
+    return item;
+  }));
+  text('starNote',(c.verifiedStars==null?'Save review pending.':'Saved stars count reviewed outcomes.')+' Candidates are provisional.');
+  const decision=$('campaignDecision');
+  const top=el('div','identity');
+  top.append(el('span','eyebrow','Shared decision'),label(c.updated?'Updated '+since(c.updated):'Awaiting an update'));
+  decision.replaceChildren(top,el('p','',excerpt(c.decision||'No decision recorded yet.',290)),el('span','link','Read the plan ↗'));
+  decision.onclick=()=>article(c.name,[c.purpose,c.decision,'### Practice recorded',
+    c.starts.toLocaleString()+' starts · '+c.ticks.toLocaleString()+' controller ticks · '+c.hours.toFixed(2)+' hours',
+    $('starNote').textContent,c.updated&&'Last record · '+date(c.updated,true)].filter(Boolean).join('\n\n'));
+  campaignClips(c.clips);
+  const teams=[...c.teams].sort((a,b)=>b.round-a.round);
+  const active=teams.filter(t=>t.status==='running');
+  const current=teams.filter(t=>t.round===c.round||t.status==='running');
+  text('teamCount',active.length+' running');
+  $('campaignTeams').replaceChildren(...current.map(t=>campaignMember(t)));
+  if(!current.length)$('campaignTeams').append(el('div','panel quiet','No assignments recorded in this round.'));
+  const records=$('campaignRecords');
+  for(const t of teams)records.append(campaignMember(t,true));
+  records.append(el('div','eyebrow','Earlier investigations'));
+  text('campaignNext',c.next?'Next review · '+date(c.next,true):'No review scheduled');
+  const log=[...c.reviews].map(r=>({title:r.title,model:r.model,time:r.time,body:r.body,
+    open:()=>article([r.title,r.model,r.time&&date(r.time,true)].filter(Boolean).join(' · '),r.body)}));
+  for(const t of current){
+    if(t.request)log.push({title:'Request · '+t.title,model:t.model,time:t.last,body:t.request,open:()=>campaignInfo(t)});
+  }
+  $('campaignLog').replaceChildren(...log.sort((a,b)=>b.time-a.time).map(item=>{
+    const row=btn('campaignEntry','',item.open);
+    const line=el('div','identity');
+    line.append(el('strong','',item.title+' ↗'),label([item.model,item.time&&date(item.time,true)].filter(Boolean).join(' · ')));
+    row.append(line,el('p','',excerpt(item.body,190)));
+    return row;
+  }));
+  if(!log.length)$('campaignLog').append(el('p','quiet','No handoffs recorded yet.'));
+}
 function research(){
   const r=state.research,teams=new Map(r.teams.map(t=>[t.name,t]));
+  campaign(r.campaign);
   const field=teams.get('joint4'), data=field?.ledger;
   const active=r.teams.filter(t=>t.status==='running');
   const last=r.reviews.at(-1);
@@ -303,7 +411,7 @@ function research(){
   study.hidden=!state.independent;
   if(state.independent){
     const [title,summary]=state.independent.split(/\n\n+/);
-    study.replaceChildren(el('span','eyebrow','New experiment · Blank start'),
+    study.replaceChildren(el('span','eyebrow',r.campaign?'Previous experiment · Blank start':'New experiment · Blank start'),
       el('strong','',plain(title).replace(/^#+ /,'')),el('span','',plain(summary)),el('span','link','Results & video ↗'));
     study.onclick=()=>article('Independent self-play',state.independent);
   }
@@ -384,7 +492,7 @@ function research(){
     const b=btn('doc','',()=>reviewInfo(t));
     b.append(el('strong','',checkName(t)),el('span','muted',reviewer(t.model)),label(date(t.time)+' ↗'));return b;
   }));
-  text('studyCount',r.teams.length+' total');
+  text('studyCount',(r.teams.length+(r.campaign?.teams.length||0))+' total');
   $('researchTeams').replaceChildren(...r.teams.map(teamRow));
   $('program').hidden=!state.program;
   $('program').onclick=()=>article('Earlier field notes · '+date(state.program_time,true),state.program);
@@ -410,7 +518,7 @@ function studyMedia(){
   list.replaceChildren(...(files.length?files:[el('div','quiet','No recordings for this filter.')]));
 }
 $('moviesOnly').onchange=studyMedia;
-$('roster').onclick=()=>{changeTab('evidence');window.scrollTo(0,0)};
+$('roster').onclick=$('campaignRoster').onclick=()=>{changeTab('evidence');window.scrollTo(0,0)};
 function practice(){
   const p=state.practice;
   $('practice').hidden=!p;
@@ -505,7 +613,7 @@ function render(){
   $('main').hidden=!state.id;
   if(!state.id){text('empty','No research cycles on record.');return}
   const onBoard=!!state.research;
-  const holder=onBoard?$('machine'):document.querySelector('#activity .stack');
+  const holder=onBoard?$(state.research.campaign?'campaignMachine':'machine'):document.querySelector('#activity .stack');
   if($('workstation').parentElement!==holder)holder.append($('workstation'));
   text('homeTab',onBoard?'Overview':'Activity');
   changeTab(tab);
@@ -585,6 +693,12 @@ async function load(){
     $('offline').hidden=true;
     if(state.research){
       const r=state.research;
+      if(r.campaign){
+        const current=r.campaign.status;
+        text('live',current==='running'?'Live':campaignLabel[current]||'Unknown');
+        $('live').className=current==='running'?'ok':current==='check needed'?'':'muted';
+        return;
+      }
       const problem=r.teams.some(t=>t.status==='check needed');
       const working=r.teams.some(t=>t.status==='running')||r.checking;
       text('live',problem?'Check needed':working?'Live':r.next?'Scheduled':'Idle');

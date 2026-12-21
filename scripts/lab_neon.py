@@ -86,7 +86,7 @@ for concise public updates. Work within the charter and the assignment, do not d
     return json.dumps(settings)
 
 
-def consume(lines, log, temp, model):
+def consume(lines, log, temp, model, *, written_report=None):
     ready = False
     result = None
     seen = set()
@@ -145,7 +145,11 @@ def consume(lines, log, temp, model):
             result = event["result"]
     require(ready and result and result["status"] == "SUCCESS", "Incomplete Neon experiment")
     require(all(counts.values()), "Missing command, image or preview inspection")
-    answer = result["response"].strip()
+    answer = (result.get("response") or "").strip()
+    if not answer and written_report and written_report.resolve() == written_report and written_report.is_file():
+        # A successful CLI turn can finish by writing the requested public report.
+        if written_report.stat().st_nlink == 1 and 0 < written_report.stat().st_size <= 128000:
+            answer = written_report.read_text().strip()
     require(answer, "Missing Neon report")
     usage = {k: v for k, v in result["usage"].items() if k.endswith("_tokens") and type(v) is int}
     return answer, dict(provider="google", model=model, tools=counts, **usage)
@@ -180,7 +184,8 @@ verify gameplay visually. Give public updates with mcp_lab_progress(message). Ne
         ]
         with subprocess.Popen(cmd, cwd=temp, env=environment(), stdin=-3, stdout=-1, stderr=-3) as proc:
             with watch_stream(proc, timeout) as lines:
-                reply, usage = consume(lines, log, temp, model)
+                report = out / "findings.md" if folder.is_relative_to(root / "runs/lab/stars/blank01") else None
+                reply, usage = consume(lines, log, temp, model, written_report=report)
                 require(proc.wait() == 0, "Neon CLI failed")
     (folder / "experiment.usage.json").write_text(json.dumps(usage, indent=2))
     (folder / "experiment.md").write_text(reply)

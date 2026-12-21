@@ -1,6 +1,7 @@
 """Bounded workstation review of a collaborative experiment during the owner's trip."""
 
 import fcntl
+import hashlib
 import json
 import shutil
 import subprocess
@@ -42,6 +43,7 @@ CONSULTANTS = {
 }
 END = 1797820740  # final check, 21 December 02:39 UTC
 SLOTS = tuple(END - 3600 * k for k in range(5, -1, -1))
+EFFECT5_SEAL = "c98f0c05b0f12d979aba4485a16ab57c416a5ea6dab16863fd2857b453420b3b"
 
 
 def slot(now):
@@ -72,6 +74,33 @@ def reviewed_stop():
         return True
     except (RuntimeError, OSError, ValueError):
         return False
+
+
+def effect5_closeout():
+    """The interrupted audit can be archived, but never used as a completed handoff."""
+    folder = BASE / "effect5"
+    seal = BASE / "incident/effect5-review/hashes.json"
+    brief = "incident/effect5-review/brief.md"
+    try:
+        for name in ("experiment.md", "experiment.usage.json", "evidence/findings.md", "evidence/request.md"):
+            try:
+                (folder / name).lstat()
+            except FileNotFoundError:
+                continue
+            return ""
+        if seal.resolve() != seal or not seal.is_file():
+            return ""
+        raw = seal.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != EFFECT5_SEAL:
+            return ""
+        hashes = json.loads(raw)
+        for path, digest in hashes.items():
+            if cycle.digest_file(BASE / path) != digest:
+                return ""
+        content = (BASE / brief).read_bytes()
+        return content.decode().strip() if hashlib.sha256(content).hexdigest() == hashes[brief] else ""
+    except (KeyError, RuntimeError, OSError, ValueError):
+        return ""
 
 
 def locked(evidence):
@@ -111,8 +140,11 @@ def brief(name):
     stream = folder / "experiment.jsonl"
     public = dash.Feed()
     public.poll(stream)
-    done = bool(dash.read(folder / "experiment.md") and dash.data(folder / "experiment.usage.json"))
-    live = dash.external(["systemctl", "--user", "is-active", unit]) == "active"
+    done = name != "effect5" and bool(
+        dash.read(folder / "experiment.md") and dash.data(folder / "experiment.usage.json")
+    )
+    activity = dash.external(["systemctl", "--user", "show", "--property=ActiveState", "--value", unit])
+    live = activity == "active"
     evidence = folder / "evidence"
     current = name.endswith(("4", "5")) and name[:-1] in routing.SEATS
     finding = dash.read(evidence / "findings.md", 60000 if current else 2500) if not evidence.is_symlink() else ""
@@ -122,6 +154,9 @@ def brief(name):
     closed = name == "field" and not done and not live and reviewed_stop()
     if closed:
         finding = dash.read(BASE / "incident/closeout.md", 1500)
+    if name == "effect5" and activity in {"inactive", "failed"}:
+        finding = effect5_closeout()
+        closed = bool(finding)
     request = dash.read(evidence / "request.md", 8000 if current else 700) if not evidence.is_symlink() else ""
     prediction = ""
     if not evidence.is_symlink() and current and not name.startswith("joint"):

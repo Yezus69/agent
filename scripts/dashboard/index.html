@@ -21,7 +21,35 @@
   <section id="main" hidden>
     <div id="research" hidden>
       <section id="overview">
+        <section id="campaign" aria-labelledby="campaignTitle" hidden>
+          <div class="campaignIntro">
+            <div>
+              <div class="kicker"><span>Super Mario 64</span><b>/</b><span id="campaignRound"></span></div>
+              <h1 id="campaignTitle"></h1>
+              <p id="campaignPurpose" class="question"></p>
+              <dl id="campaignStats"></dl>
+              <p id="starNote" class="small"></p>
+            </div>
+            <div class="panel campaignDesk">
+              <div class="panelhead"><h2 id="campaignPhase"></h2><span id="campaignState"></span></div>
+              <button id="campaignDecision"></button>
+              <div id="campaignMedia"></div>
+            </div>
+          </div>
+          <div class="sectionbar">
+            <h2>Research team <span id="teamCount"></span></h2>
+            <button class="link" id="campaignRoster">All rounds &amp; evidence ↗</button>
+          </div>
+          <div id="campaignTeams"></div>
+          <div class="sectionbar"><h2>Decisions &amp; handoffs</h2><span id="campaignNext" class="small"></span></div>
+          <div class="below">
+            <div class="panel" id="campaignLog"></div>
+            <div id="campaignMachine"></div>
+          </div>
+        </section>
         <button id="independent" hidden></button>
+        <details id="pastResearch" open>
+          <summary hidden>Earlier research · Recovery study and team map</summary>
         <div class="studyIntro">
           <div>
             <div class="kicker"><span>Super Mario 64</span><b>/</b>Self-play research</div>
@@ -48,11 +76,12 @@
           <section class="panel"><div class="panelhead"><h2>Lead decisions</h2><span id="leadCount" class="small"></span></div><div id="researchReviews"></div></section>
           <div id="machine"></div>
         </div>
+        </details>
       </section>
       <section id="studyEvidence" hidden>
         <div class="sectionbar"><h1>Gameplay &amp; evidence</h1><button id="program" class="link" hidden>Earlier field notes ↗</button></div>
         <div class="records">
-          <section class="panel"><div class="panelhead"><h2>Investigations</h2><span class="small" id="studyCount"></span></div><div id="researchTeams"></div></section>
+          <section class="panel"><div class="panelhead"><h2>Investigations</h2><span class="small" id="studyCount"></span></div><div id="campaignRecords"></div><div id="researchTeams"></div></section>
           <section class="panel"><div class="panelhead"><h2>Published recordings</h2><label class="filter"><input type="checkbox" id="moviesOnly"> Videos only</label></div><div id="studyMedia"></div></section>
         </div>
       </section>

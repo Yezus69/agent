@@ -111,3 +111,21 @@ def test_fail_closed(tmp_path, fault):
         del lines[-2]
     with pytest.raises(RuntimeError):
         neon.consume(map(json.dumps, lines), io.StringIO(), tmp_path, neon.MODEL)
+
+
+def test_preserve_successful_written_campaign_report_without_faking_a_receipt(tmp_path):
+    lines = list(trace(tmp_path))
+    lines[-1]["result"]["response"] = ""
+    path = tmp_path / "findings.md"
+    path.write_text("Measured result")
+    answer, receipt = neon.consume(map(json.dumps, lines), io.StringIO(), tmp_path, neon.MODEL, written_report=path)
+    assert answer == "Measured result" and receipt["output_tokens"] == 126
+    with pytest.raises(RuntimeError, match="Missing Neon report"):
+        neon.consume(map(json.dumps, lines), io.StringIO(), tmp_path, neon.MODEL)
+    alias = tmp_path / "alias"
+    alias.symlink_to(path)
+    with pytest.raises(RuntimeError, match="Missing Neon report"):
+        neon.consume(map(json.dumps, lines), io.StringIO(), tmp_path, neon.MODEL, written_report=alias)
+    lines[-1]["result"]["status"] = "ERROR"
+    with pytest.raises(RuntimeError, match="Incomplete"):
+        neon.consume(map(json.dumps, lines), io.StringIO(), tmp_path, neon.MODEL, written_report=path)

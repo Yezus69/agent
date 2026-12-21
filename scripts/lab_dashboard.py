@@ -247,6 +247,7 @@ def service_cpu():
     group = Path("/sys/fs/cgroup/user.slice") / f"user-{os.getuid()}.slice" / f"user@{os.getuid()}.service"
     if (LAB / "briefing/teams").is_file():
         records = sorted(group.glob("app.slice/agent-family-*.service/cpu.stat"))
+        records.extend(sorted(group.glob("app.slice/agent-stars-*.service/cpu.stat")))
     else:
         records = [group / "runs.slice/agent-research.service/cpu.stat"]
     if not records:
@@ -417,6 +418,7 @@ def reviewed_summary(base, source, entry):
 @lru_cache(maxsize=1)
 def research_teams(period):
     import lab_shift as shift
+    import star_campaign
 
     marker = LAB / "briefing/teams"
     if not marker.is_file() or marker.is_symlink() or marker.parent.is_symlink() or shift.BASE.resolve() != shift.BASE:
@@ -465,6 +467,7 @@ def research_teams(period):
         checking=checking,
         total=len(shift.SLOTS),
         comparison=paired_outcomes(shift.BASE),
+        campaign=star_campaign.snapshot() if LAB == star_campaign.cycle.LAB else None,
     )
 
 

@@ -1,7 +1,7 @@
 """Record real SM64 practice from empty power-ons using only the actor's own commands."""
 
 import json
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +12,10 @@ from scripts.verify_practice import Trace, verify
 
 
 def collect(path: Path, actor, seeds: np.ndarray, horizon: int, stride: int = 2, gpus=(0, 1, 2)):
+    return _collect(path, actor, seeds, horizon, stride, gpus)
+
+
+def _collect(path, actor, seeds, horizon, stride, gpus, *, power_on=None):
     seeds = np.asarray(seeds)
     if seeds.ndim != 1 or not seeds.size or seeds.dtype.kind not in "iu" or horizon <= 0 or stride <= 0:
         raise ValueError("expected one integer seed per start and positive horizon and stride")
@@ -25,11 +29,18 @@ def collect(path: Path, actor, seeds: np.ndarray, horizon: int, stride: int = 2,
     inputs = np.lib.format.open_memmap(path / "inputs.npy", mode="w+", dtype=np.uint8, shape=(n, horizon, 60, 80, 3))
     trace = Trace(n, horizon, 0, stride, streaming=True, record_inputs=True)
     done = 0
+    origin = {"blank": True}
     try:
         actor.reset(n)
-        with closing(
-            matched_play(path / "sims", seeds, gpus, BUTTONS, plans, streaming_start=True, trace=trace)
-        ) as game:
+        if (path / "sims").exists() or (path / "sims").is_symlink():
+            raise FileExistsError("simulator directory must start empty")
+        boot = nullcontext() if power_on is None else power_on(path, n, origin)
+        with (
+            boot,
+            closing(
+                matched_play(path / "sims", seeds, gpus, BUTTONS, plans, streaming_start=True, trace=trace)
+            ) as game,
+        ):
             for t, rgb in enumerate(game):
                 if rgb.shape != (n, 240, 320, 3) or rgb.dtype != np.uint8:
                     raise ValueError("unexpected frame")
@@ -56,8 +67,8 @@ def collect(path: Path, actor, seeds: np.ndarray, horizon: int, stride: int = 2,
             horizon=horizon,
             body_hours=n * done / 36000,
             streaming_start=True,
-            blank=True,
             record_inputs=True,
+            **origin,
         )
         (path / "run.json").write_text(json.dumps(run, indent=2) + "\n")
         inputs.flush()

@@ -90,6 +90,73 @@ def test_no_automatic_retry_of_stopped_field(board, monkeypatch):
     assert not ls.should_start(2, ls.roster(), 1200)
 
 
+@pytest.fixture()
+def effect_review(board, monkeypatch):
+    worker = board / "effect5"
+    (worker / "evidence").mkdir(parents=True)
+    folder = board / "incident/effect5-review"
+    folder.mkdir(parents=True)
+    seal = folder / "hashes.json"
+    hashes = {}
+    for path, text in (
+        (worker / "log", "Missing Neon report"),
+        (worker / "evidence/event_inventory.json", "[]"),
+        (worker / "evidence/full_audit_metrics.json", "{}"),
+        (folder / "brief.md", "Closed as incomplete. No gain."),
+    ):
+        path.write_text(text)
+        hashes[str(path.relative_to(board))] = ls.cycle.digest_file(path)
+    seal.write_text(json.dumps(hashes))
+    monkeypatch.setattr(ls, "EFFECT5_SEAL", ls.cycle.digest_file(seal))
+    monkeypatch.setattr(ls.dash, "external", lambda _: "inactive")
+    return worker, folder
+
+
+def test_only_the_verified_effect5_stop_is_reviewed(effect_review, board):
+    (board / "effect4").mkdir()
+    row = ls.brief("effect5")
+    assert row["status"] == "reviewed stop" and "incomplete" in row["finding"]
+    assert not row["update"] and ls.brief("effect4")["status"] == "check needed"
+    assert "effect" not in ls.routing.seats([row], False, True)[0]
+
+
+@pytest.mark.parametrize("activity", ["active", "activating", "deactivating", ""])
+def test_effect5_requires_a_confirmed_stop(effect_review, monkeypatch, activity):
+    monkeypatch.setattr(ls.dash, "external", lambda _: activity)
+    row = ls.brief("effect5")
+    assert row["status"] == ("running" if activity == "active" else "check needed")
+    assert "Closed as incomplete" not in row["finding"]
+
+
+def test_effect5_cannot_be_completed_retroactively(effect_review):
+    worker, _ = effect_review
+    (worker / "experiment.md").write_text("late report")
+    assert ls.brief("effect5")["status"] == "check needed"
+    (worker / "experiment.usage.json").write_text('{"provider":"google"}')
+    assert ls.brief("effect5")["status"] == "check needed"
+
+
+@pytest.mark.parametrize("change", ["log", "seal", "forged", "symlink", "metrics", "dangling"])
+def test_effect5_verifies_seal_and_original_evidence(effect_review, change):
+    worker, folder = effect_review
+    if change == "log":
+        (worker / "log").write_text("changed")
+    elif change == "seal":
+        (folder / "hashes.json").write_text("{}")
+    elif change == "forged":
+        (folder / "brief.md").write_text("unverified conclusion")
+    elif change == "symlink":
+        src = worker / "evidence/event_inventory.json"
+        src.rename(worker / "copy")
+        src.symlink_to(worker / "copy")
+    elif change == "metrics":
+        (worker / "evidence/full_audit_metrics.json").unlink()
+    else:
+        (worker / "experiment.usage.json").symlink_to(worker / "missing")
+    row = ls.brief("effect5")
+    assert row["status"] == "check needed" and "unverified conclusion" not in row["finding"]
+
+
 def test_only_reviewed_first_stop_and_real_completed_successor_may_proceed(board, monkeypatch):
     old = dict(name="field", status="reviewed stop")
     done = dict(name="joint2", status="finished")

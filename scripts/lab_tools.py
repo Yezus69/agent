@@ -308,7 +308,30 @@ def policy(repo, work, out, mode, temp):
     for dev in [*Path("/dev").glob("nvidia*"), *Path("/dev/dri").glob("*")]:
         if dev.is_char_device():
             paths.append((dev, 32774))
-    for path in (GPU, HUB, repo / ".git", repo / "runs", repo / "binaries", work, out):
+    sources = [repo / "runs"]
+    stars = repo / "runs/lab/stars/blank01"
+    if out.is_relative_to(stars):
+        # Keep assisted gameplay, evaluation histories and saved files outside the learner.
+        clean = repo / "runs/lab/independent/20261220"
+        sources = [stars]
+        for i in range(3):
+            probe = clean / f"probe{i}"
+            paths.extend(
+                (probe / name, 4)
+                for name in (
+                    "inputs.npy",
+                    "rgb.npy",
+                    "labels.npy",
+                    "actions.npz",
+                    "wire.npz",
+                    "run.json",
+                    "verification.json",
+                    "overview.jpg",
+                )
+                if (probe / name).is_file()
+            )
+        paths.extend((clean / name, 4) for name in ("brain.pt", "goals.json", "protocol.md"))
+    for path in (GPU, HUB, repo / ".git", *sources, repo / "binaries", work, out):
         paths.append((path, 13))
     for path in [work, out, temp] if mode == "write" else [temp]:
         paths.append((path, 0x77BF))  # regular files, directories, pipes, links and sockets
@@ -335,6 +358,8 @@ def policy(repo, work, out, mode, temp):
         GIT_OPTIONAL_LOCKS="0",
         GIT_TERMINAL_PROMPT="0",
     )
+    if out.is_relative_to(stars):
+        env.update(STAR_LAB=stars, SELF_PLAY=clean)
     return paths, env
 
 
