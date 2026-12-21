@@ -1,4 +1,4 @@
-"""Delayed language evidence for motor learning. Never hold a pad waiting for a model."""
+"""Delayed context evidence for motor learning. Never hold a pad waiting for a model."""
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -22,7 +22,7 @@ class Sample:
 
 
 class SceneFeedback:
-    """A single in-flight batch. Insufficient evidence leaves that experience uncredited."""
+    """Attach a delayed context to its original attempt without filtering prediction updates."""
 
     def __init__(self, reader, buttons, center, stride=2, on_result=None, observe_passive=None):
         if stride < 1:
@@ -41,10 +41,13 @@ class SceneFeedback:
         self.history = [deque(maxlen=3 * self.stride + 1) for _ in range(n)]
         self.last_passive = [None] * n
         self.passive_count = 0
-        self.accepted = self.deferred = self.skipped = 0
+        self.skipped = 0
         self.errors = 0
 
-    def poll(self, update):
+    def hands_off(self, event):
+        return bool((event.pads[:, 0] == self.center).all() and not event.pads[:, 1:].any())
+
+    def poll(self):
         if self.future is None or not self.future.done():
             return
         future, self.future = self.future, None
@@ -65,12 +68,6 @@ class SceneFeedback:
                 self.passive_count += 1
                 if self.observe_passive is not None:
                     self.observe_passive(sample, hypothesis)
-            elif hypothesis.context == "playable":
-                # Allows prediction updates only. It cannot prove causation or completion.
-                update(sample.before, sample.action, sample.after, body=sample.body, goal_for_avoid=sample.goal)
-                self.accepted += 1
-            else:
-                self.deferred += 1
             if self.on_result is not None:
                 self.on_result(sample, hypothesis, self.tick - sample.end)
 
@@ -98,7 +95,7 @@ class SceneFeedback:
             clips.append(np.stack([h[j][0] for j in range(0, len(h), self.stride)]))
             histories.append(summarize(pads, self.center, self.buttons))
             aid, goal = event.payload
-            passive = bool((event.pads[:, 0] == self.center).all() and not event.pads[:, 1:].any())
+            passive = self.hands_off(event)
             samples.append(
                 Sample(i, self.tick - len(event.pads), self.tick, event.before, frames[i].copy(), aid, goal, passive)
             )

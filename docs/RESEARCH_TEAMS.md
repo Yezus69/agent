@@ -48,6 +48,29 @@ the raw batches first and writes `first_read.md` before access to the current fi
 names can reveal conditions, so report any unblinding. A closing synthesis informs the next
 question. Free prose is evidence. It cannot change the schedule, permissions, prices or launch code.
 
+## What the player learns from a paid teacher
+
+The research models design experiments. Only the lead can ask Gemini Helium or Claude Sonnet
+to review the player's own training observations. Keep the player's objective separate from the
+effect it expected on this attempt. Say when an input was random or the expectation is unknown.
+Ask what changed, what would have continued without intervention, which prerequisite failed,
+and what evidence would overturn that interpretation. Never request a route or controls.
+
+1. Capture a short training batch with `stride=1`. Keep the original actions, wire, observations and
+   verification records. Exclude controls, selection data and exams. Review lineage before export.
+2. Use [teacher_frames.prepare](../scripts/teacher_frames.py) on a new evidence folder under
+   `runs/lab/autonomy/paid-training`. Each clip stays inside one start. It retains the whole native
+   image at every 100 ms decision, with numbers outside the image. The intervening pad follows its
+   picture. No last pad appears without a subsequent observation.
+3. Use [teacher_request.review](../scripts/teacher_request.py) with the objective, recorded activity, precise uncertainty
+   and manual on the lead host. Reuse a verified answer to the same question. Never reissue a failed
+   or incomplete request. Verify the receipt, page order, timeline and cited observations against the
+   images. Review overlays and transitions at full cadence before accepting any temporal labels.
+4. Report all calls, body-hours, cost and exclusions in the handoff. Keep responses out of the motor
+   and of frozen evaluation. [Distillation](../scripts/distill_scenes.py) accepts only agreed categories
+   from the two independent reviews in its annotation format. A diagnostic narrative requires separate
+   verification. No teacher judgement establishes causation or earns a reward by itself.
+
 ## Reading the campaign
 
 The [dashboard](http://100.126.86.116:8765/) shows the roster and recoveries. Use the owner's

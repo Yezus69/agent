@@ -75,11 +75,11 @@ class EffectActor:
             raise ValueError("expected one previous command per body")
         events = []
         if self.scenes is not None:
-            self.scenes.poll(self.nav.observe_frames)
+            self.scenes.poll()
         for i, frame in enumerate(frames):
             event = self.feedback.observe(i, None if issued is None else issued[i], valid[i])
             events.append(event)
-            if event is not None and self.scenes is None:
+            if event is not None and (self.scenes is None or not self.scenes.hands_off(event)):
                 aid, goal = event.payload
                 self.nav.observe_frames(event.before, aid, frame, body=i, goal_for_avoid=goal)
         if self.scenes is not None:
@@ -107,5 +107,5 @@ class EffectActor:
     def act(self, rgb):
         """Standalone collector path. For mixed policies call step with final issued controls."""
         frames = self.nav._to_60x80(rgb)
-        self.sent = self.step(frames, self.sent, images=rgb)
+        self.sent = self.step(frames, self.sent)
         return self.sent.copy()

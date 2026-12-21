@@ -5,7 +5,7 @@ import pytest
 
 from couch.brain.action_feedback import EffectActor
 from couch.brain.scene_feedback import SceneFeedback
-from couch.brain.scene_reader import Hypothesis, prompt, summarize
+from couch.brain.scene_reader import Hypothesis, summarize
 
 
 def test_hypotheses_are_evidence_only():
@@ -17,7 +17,6 @@ def test_hypotheses_are_evidence_only():
     assert "1 ticks stick center, X" in log and "2 ticks stick center, no buttons" in log
     with pytest.raises(ValueError):
         summarize(np.zeros((5, 2)), 2, ["X"])
-    assert "stir the eggs" in prompt("GOAL: stir the eggs", "cook", log)
 
 
 class Reader:
@@ -49,9 +48,10 @@ class Learner:
 
 
 @pytest.mark.parametrize("reset", [True, False])
-def test_slow_reasoning_never_blocks_and_credits_only_the_origin(reset):
+def test_context_cannot_drop_predictions_or_update_a_later_attempt(reset):
     reader = Reader()
-    scenes = SceneFeedback(reader, ["X"], 0, stride=1)
+    notes = []
+    scenes = SceneFeedback(reader, ["X"], 0, stride=1, on_result=lambda s, h, delay: notes.append((s, h)))
     nav = Learner()
     actor = EffectActor(nav, 3, lambda f: f[:, 0].tolist(), lambda last, f: np.ones(2, bool), scenes=scenes)
     actor.reset(2)
@@ -66,8 +66,9 @@ def test_slow_reasoning_never_blocks_and_credits_only_the_origin(reset):
         assert reader.started.wait(2)
         for t in range(4, 9):
             sent = step(t, sent)
-            assert sent[:, 0].tolist() == [1, 1]
-        assert not nav.changes and not reader.resume.is_set()
+            assert sent[:, 0].tolist() == [0, 0]
+        assert nav.changes == [0, 1] and nav.window == (0, 3, 1, 0)
+        assert not notes and not reader.resume.is_set()
         assert scenes.skipped == 2
         assert reader.clips[0][:, 0].tolist() == [50, 51, 52, 53]
         assert reader.histories[0].count("position 1, X") == 3
@@ -77,11 +78,11 @@ def test_slow_reasoning_never_blocks_and_credits_only_the_origin(reset):
         scenes.future.result(timeout=2)
         sent = step(9, None if reset else sent)
         if reset:
-            assert not nav.changes
+            assert not nav.changes and not notes
         else:
-            assert nav.changes == [1] and nav.window == (0, 3, 1, 0)
-            assert sent[:, 0].tolist() == [1, 0]
-            assert scenes.accepted == 1 and scenes.deferred == 1
+            assert nav.changes == [0, 1] and nav.window == (0, 3, 1, 0)
+            assert sent[:, 0].tolist() == [0, 0]
+            assert [(s.start, s.end, h.context) for s, h in notes] == [(0, 3, "scripted"), (0, 3, "playable")]
     finally:
         reader.resume.set()
         scenes.close()
@@ -101,8 +102,8 @@ def test_neutral_dynamics_are_separate_even_when_language_predicts_playable():
         for t in range(4):
             sent = actor.step(np.array([[t], [t]]), sent)
         scenes.future.result(timeout=2)
-        scenes.poll(nav.observe_frames)
-        assert not nav.changes and scenes.accepted == 0
+        scenes.poll()
+        assert not nav.changes
         assert passive == [0, 1] and scenes.passive_count == 2
         sample, hypothesis = scenes.last_passive[1]
         assert hypothesis.context == "playable" and sample.before.item() == 0 and sample.after.item() == 3

@@ -1770,3 +1770,17 @@ only after it agrees with it on the planner's own pools (the WM foot cost ran ag
   Predicting a change in appearance can reward zoom, turning, or changing scenery. A separate detector
   recognized a new room on the other arm after the fact. That is insufficient to show it can be reached
   deliberately. See [the evidence and exclusions](BLANK_SKILLS.md).
+
+- **Round 7, paid teaching and action credit (12-21).** Sonnet 5.5 and Gemini Helium XHigh
+  reviewed the player's own training footage. A small neural context head learned from their
+  agreement. On 45 previously inspected selection endpoints after exact frame deduplication,
+  false ordinary-play calls fell from 5/32 to 0/32 with 13/13 retained. Yet using its categories
+  to drop prediction updates removed 2,322 of 8,463 non-neutral attempts. Over 8,647 matched
+  windows the prediction error rose from 0.76384 to 0.77659. Some rejected attempts visibly
+  involve ordinary movement or swimming. The filter was removed. Predicting a scene and assigning
+  control are separate problems. A dense review of 120 native observations also caught the first
+  student calling an automatic camera pullback ordinary play. Refitting on those training pictures
+  corrected that example, with no demonstrated transfer or gameplay gain. Record every decision,
+  index the command after its picture, and verify whether a useful response persists across the next
+  interaction. [Replay](../runs/lab/stars/blank01/round-0007/lead/teacher/stream_result.md)
+  and [native review](../runs/lab/stars/blank01/round-0007/lead/teacher/native/report.md).

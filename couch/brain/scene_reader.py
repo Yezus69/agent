@@ -1,11 +1,12 @@
-"""Local visual hypotheses from past observations and executed controls. No action generation."""
+"""Read visual context using the player’s own encoder and distilled weights."""
 
 from dataclasses import dataclass
 from itertools import groupby
 
 import numpy as np
-
-from couch.brain.task_brief import parse_manual
+import torch
+from torch import nn
+from torch.nn import functional as F
 
 
 @dataclass(frozen=True)
@@ -46,79 +47,59 @@ def summarize(pads, neutral, buttons):
     return "; ".join(f"{i} to {i + 1}: " + interval(part) for i, part in enumerate(np.split(pads, 3), 1))
 
 
-def prompt(manual, avatar, history):
-    brief = parse_manual(manual)
-    objective = brief.objectives[0].text if brief.objectives else manual
-    observations = brief.for_role("observation")
-    evidence = observations[0].text if observations else ""
-    caution = (
-        "Establish WHO is moving what before learning. Seeing a character can mean a title screen or an automatic "
-        "introduction. If the view moves even with hands off, consider momentum and camera follow as well as a "
-        "scripted flyover. Do not assume issuing a command caused a change."
-    )
-    return f"""You are an embodied player learning the rules of a game by experimentation.
-{manual.splitlines()[0]}
-Avatar: {avatar}. Objective: {objective}
-Manual evidence: {evidence}
-You saw these four successive images. You issued these commands between them: {history}.
-{caution}
-Report four short lines about the final screen, under 12 words per line. No actions, walkthroughs or locations to visit.
-SEE: what is visible, including any menu, the avatar, and normal in-world status indicators
-PASSIVE: what would continue without new input
-TEST: visual evidence that would distinguish control from automatic motion
-MODE: choose exactly one word:
-INTERFACE for a menu, selection screen, title portrait or dialogue/pause overlay
-SCRIPTED for a cinematic, flyover or automatic arrival
-PLAYABLE for active play with normal gameplay indicators and an in-world avatar
-UNCERTAIN for ambiguous evidence"""
+CONTEXTS = ("playable", "interface", "scripted")
+CHANGES = ("travel", "view", "interface", "automatic", "still")
 
 
-class SceneReader:
-    def __init__(self, manual, avatar, device, model="Qwen/Qwen3-VL-8B-Instruct"):
-        import torch
-        from transformers import AutoTokenizer, Qwen3VLForConditionalGeneration
-        from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import Qwen2VLImageProcessorPil
+def features(encoder, clips):
+    if clips.ndim != 5 or clips.shape[1] != 4 or clips.shape[-1] != 3 or clips.dtype != torch.uint8:
+        raise ValueError("expected four successive RGB observations")
+    pixels = clips.flatten(0, 1).permute(0, 3, 1, 2).float() / 127.5 - 1
+    z = F.normalize(encoder(pixels).flatten(1), dim=-1).view(len(clips), 4, -1)
+    delta = F.normalize(z.diff(dim=1), dim=-1)
+    return z, F.normalize(torch.cat((z, delta), dim=1).flatten(1), dim=-1)
 
-        self.device = device
-        self.vision = Qwen2VLImageProcessorPil.from_pretrained(model, local_files_only=True)
-        self.tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True, padding_side="left")
-        self.net = (
-            Qwen3VLForConditionalGeneration.from_pretrained(model, local_files_only=True, dtype=torch.bfloat16)
-            .to(device)
-            .eval()
-        )
-        self.manual, self.avatar = manual, avatar
 
+class SceneReader(nn.Module):
+    """Only the two heads are new. The encoder is shared with the visual policy."""
+
+    def __init__(self, encoder, width):
+        super().__init__()
+        self.encoder = encoder
+        self.context = nn.Linear(width, len(CONTEXTS))
+        self.change = nn.Linear(7 * width, len(CHANGES))
+
+    @classmethod
+    def from_weights(cls, encoder, path):
+        state = torch.load(path, weights_only=True, map_location="cpu")
+        stored = {k.removeprefix("encoder."): v for k, v in state.items() if k.startswith("encoder.")}
+        current = encoder.state_dict()
+        if stored.keys() != current.keys() or any(not torch.equal(v.cpu(), stored[k]) for k, v in current.items()):
+            raise ValueError("context weights belong to a different visual encoder")
+        with torch.random.fork_rng(devices=[]):
+            reader = cls(encoder, state["context.weight"].shape[1])
+        device = next(encoder.parameters()).device
+        for name in ("context", "change"):
+            head = getattr(reader, name)
+            head.load_state_dict({k.removeprefix(name + "."): v for k, v in state.items() if k.startswith(name + ".")})
+            head.to(device)
+        return reader
+
+    def forward(self, clips):
+        frames, motion = features(self.encoder, clips)
+        return self.context(frames), self.change(motion)
+
+    @torch.inference_mode()
     def read(self, clips, histories):
-        import torch
-        from PIL import Image
-
         if len(clips) != len(histories):
             raise ValueError("one command history per clip")
-        if len(clips) > 4:
-            return [
-                result for i in range(0, len(clips), 4) for result in self.read(clips[i : i + 4], histories[i : i + 4])
-            ]
         if not clips:
             return []
-        images = []
-        texts = []
-        for clip, history in zip(clips, histories, strict=True):
-            if len(clip) != 4:
-                raise ValueError("expected four chronological observations")
-            images.extend(Image.fromarray(x).resize((320, 240), Image.Resampling.BILINEAR) for x in clip)
-            query = prompt(self.manual, self.avatar, history)
-            msg = [dict(role="user", content=[dict(type="image") for _ in range(4)] + [dict(type="text", text=query)])]
-            texts.append(self.tokenizer.apply_chat_template(msg, tokenize=False, add_generation_prompt=True))
-        img = self.vision(images=images, return_tensors="pt")
-        count = int(img.image_grid_thw[0].prod() // self.vision.merge_size**2)
-        if any(t.count("<|image_pad|>") != 4 for t in texts):
-            raise ValueError("unexpected image placeholders")
-        texts = [t.replace("<|image_pad|>", "<|image_pad|>" * count) for t in texts]
-        tok = self.tokenizer(texts, padding=True, return_tensors="pt", add_special_tokens=False)
-        tok.update(img)
-        tok["mm_token_type_ids"] = (tok.input_ids == self.net.config.image_token_id).long()
-        with torch.inference_mode():
-            ids = self.net.generate(**tok.to(self.device), max_new_tokens=112, do_sample=False)
-        answers = self.tokenizer.batch_decode(ids[:, tok.input_ids.shape[1] :], skip_special_tokens=True)
-        return [Hypothesis.parse(text) for text in answers]
+        x = torch.as_tensor(np.stack(clips), device=self.context.weight.device)
+        modes, changes = self(x)
+        results = []
+        for row, change in zip(modes.argmax(-1).tolist(), changes.argmax(-1).tolist(), strict=True):
+            # Mixed windows cannot credit an uninterrupted motor attempt. Motion is never a reward.
+            context = CONTEXTS[row[-1]] if len(set(row)) == 1 else "uncertain"
+            results.append(Hypothesis(context, CHANGES[change], "", ""))
+        return results

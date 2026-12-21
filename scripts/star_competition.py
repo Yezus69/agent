@@ -244,7 +244,7 @@ def workspace(r, name):
                             "blank_practice",
                             "star_practice",
                             "star_evidence",
-                            "compile_request",
+                            "distill_scenes",
                             "audit_lumine2_h2",
                             "film",
                         )

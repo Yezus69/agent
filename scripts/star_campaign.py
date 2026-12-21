@@ -49,6 +49,9 @@ per continuity.md. Use scripts.star_practice.collect in a new directory under $L
 with [::4,::4] and log every issued pad. Use only scripts.prepare_effects.PRACTICE seeds for practice.
 No exams. Stop on any integrity failure. Save resumable neural weights, optimizer and lineage. Stay under
 38 GB new evidence per round. Use short commands with separate batches. Never rerun interrupted starts.
+For teacher review, reserve a short verified training batch with stride=1 so every decision retains the
+whole native RGB frame. Record the request, the learner's own predicted effect, and whether the controls
+were exploratory. Ask the lead which ambiguity needs a paired comparison. Never send control or exam data.
 Publish representative gameplay as evidence/showcase.mp4 with accurate captions and speed. Report candidates
 promptly. Include sourceBatch relative to the field evidence directory in any candidate status.json.
 Check $STAR_LAB/STOP between batches."""
