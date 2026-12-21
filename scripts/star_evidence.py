@@ -107,12 +107,34 @@ def _linked(batch, records):
         batch = parent
 
 
-def _review(base, number, audit, records, candidates):
-    status, digest = _record(audit / "evidence/status.json")
+def _audit_receipt(audit):
     usage, _ = _record(audit / "experiment.usage.json")
     _require(usage["provider"] == "google" and usage["model"] == "gemini-4-neon-xhigh")
     _require(all(type(usage["tools"][k]) is int and usage["tools"][k] > 0 for k in ("image", "read_file", "command")))
     _require(_written(audit / "experiment.md") and _written(audit / "evidence/findings.md"))
+
+
+def _rejection(base, number, audit, records, candidates):
+    """A negative review resolves exactly one claim, never a star count across rounds."""
+    decision, _ = _record(audit / "evidence/rejection.json")
+    origin = decision["sourceRound"]
+    _require(decision["decision"] == "rejected" and type(origin) is int and 0 < origin <= number)
+    field = base / f"round-{origin:04d}" / "field/evidence"
+    name = decision["sourceBatch"]
+    _require(isinstance(name, str) and not Path(name).is_absolute() and ".." not in Path(name).parts)
+    source = str(field / name)
+    run, receipt = records[source]
+    _require(run.get("campaign_batch") == source and receipt == decision["verificationSha256"])
+    status, digest = _record(field / "status.json")
+    _require(status["candidateStars"] == candidates[origin] > 0 and digest == decision["statusSha256"])
+    _require(status.get("sourceBatch", name) == name)
+    _require(_digest((field / "candidate.md").read_bytes()) == decision["candidateSha256"])
+    _require(_digest((audit / "evidence/findings.md").read_bytes()) == decision["findingsSha256"])
+    return origin
+
+
+def _review(base, number, audit, records, candidates):
+    status, digest = _record(audit / "evidence/status.json")
     origin, stars = status["sourceRound"], status["reviewedStars"]
     _require(type(origin) is int and 0 < origin <= number)
     _require(type(stars) is int and 0 < stars <= candidates[origin] and type(status["completed"]) is bool)
@@ -127,13 +149,21 @@ def _review(base, number, audit, records, candidates):
     _require(Path(source).is_relative_to(field) and source in records)
     _require(origin <= int(Path(reboot).relative_to(base).parts[0][6:]) <= number)
     _require(records[reboot][0]["parent"]["batch"] == source)
-    return stars, status["completed"], digest
+    return origin, stars, status["completed"], digest
 
 
 def counts(base: Path):
     base = base.absolute()
     result = dict(
-        starts=0, ticks=0, hours=0.0, batches=0, candidateStars=None, verifiedStars=0, finished=False, issues=[]
+        starts=0,
+        ticks=0,
+        hours=0.0,
+        batches=0,
+        candidateStars=None,
+        pendingStars=None,
+        verifiedStars=0,
+        finished=False,
+        issues=[],
     )
     issues = result["issues"]
     if not base.is_dir() or base.resolve() != base:
@@ -173,17 +203,30 @@ def counts(base: Path):
         result["starts"] += run["starts"]
         result["ticks"] += run["starts"] * run["ticks"]
     result["hours"] = result["ticks"] / 36000
+    pending, reviewed, rejected = {}, set(), set()
     for number, folder in rounds:
         if number in candidates and any(Path(p).is_relative_to(folder) for p in records):
             result["candidateStars"] = candidates[number]
+            pending[number] = candidates[number]
         audit = folder / "audit"
-        if not (audit / "evidence/status.json").exists():
+        positive = (audit / "evidence/status.json").exists()
+        negative = (audit / "evidence/rejection.json").exists()
+        if not positive and not negative:
             continue
         try:
-            stars, complete, digest = _review(base, number, audit, records, candidates)
+            _require(positive != negative)
+            _audit_receipt(audit)
+            if negative:
+                origin = _rejection(base, number, audit, records, candidates)
+                _require(origin not in reviewed)
+                rejected.add(origin)
+                continue
+            origin, stars, complete, digest = _review(base, number, audit, records, candidates)
+            _require(origin not in rejected)
             if stars < result["verifiedStars"]:
                 issues.append(f"Round {number} reports a lower reviewed star count")
                 continue
+            reviewed.add(origin)
             result["verifiedStars"] = stars
             result["finished"] = False
             if complete and (base / "approval.json").exists():
@@ -196,5 +239,8 @@ def counts(base: Path):
                 )
         except errors:
             issues.append(f"Round {number} lacks a verified audit handoff")
-    result["finished"] = result["finished"] and not issues
+    result["pendingStars"] = max(
+        (n for origin, n in pending.items() if origin not in rejected and n > result["verifiedStars"]), default=None
+    )
+    result["finished"] = result["finished"] and not issues and result["pendingStars"] is None
     return result

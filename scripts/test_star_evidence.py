@@ -85,6 +85,25 @@ def claim(base, number=1, stars=1, *, later=False, completed=False):
     return source, reboot, audit
 
 
+def reject(source, audit):
+    field = source.parent
+    findings = audit / "evidence/findings.md"
+    findings.write_text("The HUD counter did not change after the animation.")
+    (audit / "evidence/status.json").unlink()
+    path = audit / "evidence/rejection.json"
+    write(
+        path,
+        decision="rejected",
+        sourceRound=int(field.parents[1].name[6:]),
+        sourceBatch=source.name,
+        statusSha256=digest(field / "status.json"),
+        candidateSha256=digest(field / "candidate.md"),
+        verificationSha256=digest(source / "verification.json"),
+        findingsSha256=digest(findings),
+    )
+    return path
+
+
 def test_only_complete_unaliased_field_batches_are_shown(tmp_path):
     path = batch(tmp_path, name="nested/initial", campaign=False)
     (path.parent / "link").symlink_to(path)
@@ -92,7 +111,15 @@ def test_only_complete_unaliased_field_batches_are_shown(tmp_path):
     fake.mkdir(parents=True)
     (fake / "run.json").write_text("misplaced")
     assert counts(tmp_path) == dict(
-        starts=1, batches=1, ticks=20, hours=20 / 36000, candidateStars=None, verifiedStars=0, finished=False, issues=[]
+        starts=1,
+        batches=1,
+        ticks=20,
+        hours=20 / 36000,
+        candidateStars=None,
+        pendingStars=None,
+        verifiedStars=0,
+        finished=False,
+        issues=[],
     )
 
 
@@ -176,3 +203,81 @@ def test_finish_needs_distinct_approval_for_exact_review(tmp_path):
     with status.open("a") as f:
         f.write("\n")
     assert not counts(tmp_path)["finished"]
+
+
+def test_rejection_resolves_only_that_round_and_preserves_prior_stars(tmp_path):
+    claim(tmp_path)
+    first, _, audit = claim(tmp_path, 2, 2, later=True)
+    reject(first, audit)
+    result = counts(tmp_path)
+    assert result["candidateStars"] == 2 and result["verifiedStars"] == 1
+    assert result["pendingStars"] is None and not result["issues"] and not result["finished"]
+    _, _, other = claim(tmp_path, 4, 2)
+    status = other / "evidence/status.json"
+    saved = status.read_bytes()
+    status.unlink()
+    assert counts(tmp_path)["pendingStars"] == 2
+    status.write_bytes(saved)
+    result = counts(tmp_path)
+    assert result["verifiedStars"] == 2 and result["pendingStars"] is None and not result["issues"]
+
+
+def test_rejection_cannot_dispose_of_prior_unresolved_claim(tmp_path):
+    _, _, older = claim(tmp_path, 1, 2)
+    (older / "evidence/status.json").unlink()
+    source, _, newer = claim(tmp_path, 2, 1)
+    reject(source, newer)
+    result = counts(tmp_path)
+    assert result["pendingStars"] == 2 and result["candidateStars"] == 1
+    assert not result["verifiedStars"] and not result["issues"]
+
+
+def test_rejection_requires_no_reboot_but_must_match_declared_batch(tmp_path):
+    source, reboot, audit = claim(tmp_path)
+    reboot.rename(tmp_path / "excluded")
+    write(source.parent / "status.json", candidateStars=1, sourceBatch=source.name)
+    path = reject(source, audit)
+    row = counts(tmp_path)
+    assert row["batches"] == 1 and row["pendingStars"] is None and not row["issues"]
+    unrelated = batch(tmp_path, name="unrelated")
+    decision = json.loads(path.read_text())
+    decision.update(sourceBatch=unrelated.name, verificationSha256=digest(unrelated / "verification.json"))
+    write(path, **decision)
+    row = counts(tmp_path)
+    assert row["pendingStars"] == 1 and row["issues"]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["status", "candidate", "batch", "findings", "usage", "missing", "conflict", "alias", "origin", "path", "foreign"],
+)
+def test_invalid_rejection_cannot_clear_pending_claim(tmp_path, bad):
+    source, _, audit = claim(tmp_path)
+    status = audit / "evidence/status.json"
+    positive = status.read_bytes()
+    path = reject(source, audit)
+    if bad in ("status", "candidate", "batch", "findings"):
+        target = {
+            "status": source.parent / "status.json",
+            "candidate": source.parent / "candidate.md",
+            "batch": source / "verification.json",
+            "findings": audit / "evidence/findings.md",
+        }[bad]
+        with target.open("a") as f:
+            f.write("\n")
+    elif bad == "usage":
+        write(audit / "experiment.usage.json", provider="google", model="wrong")
+    elif bad == "missing":
+        (audit / "experiment.md").unlink()
+    elif bad == "conflict":
+        status.write_bytes(positive)
+    elif bad == "alias":
+        path.symlink_to(path.rename(tmp_path / "elsewhere"))
+    elif bad == "foreign":
+        external, _, other = claim(tmp_path / "other")
+        path.write_bytes(reject(external, other).read_bytes())
+    else:
+        change = {"sourceRound": True} if bad == "origin" else {"sourceBatch": str(source)}
+        write(path, **(json.loads(path.read_text()) | change))
+    result = counts(tmp_path)
+    assert result["issues"] and result["verifiedStars"] == 0 and result["pendingStars"] == 1
