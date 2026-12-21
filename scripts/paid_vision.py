@@ -155,6 +155,8 @@ def _validate(raw, receipt):
         raise _Rejected("Unverified subscription use")
     if not _positive(turns) or not _counts(receipt):
         raise _Rejected("Missing or invalid turn or token counts")
+    if _refused(receipt):
+        raise _Rejected("Provider refused this review")
     if not receipt["billing_verified"] or not receipt["assistant_model_matches"]:
         raise _Rejected("Unverified model or billing")
     if not receipt["tool_free"] or receipt["denial_count"] != 0:
@@ -163,6 +165,21 @@ def _validate(raw, receipt):
         raise _Rejected("Missing or unsuccessful public result")
     receipt.update(tools={}, overage_usd=0)
     return reply
+
+
+def _refused(record):
+    """A refused turn supplies no training data. Only isolate it if subscription use was verified."""
+    return (
+        record.get("stop_reason") == "refusal"
+        and record.get("result_success") is False
+        and record.get("error_event") is True
+        and record.get("result_count") == 1
+        and record.get("billing_verified") is True
+        and record.get("tool_free") is True
+        and record.get("denial_count") == 0
+        and record.get("isUsingOverage") is False
+        and _positive(record.get("num_turns"))
+    )
 
 
 def _complete(saved):
@@ -281,7 +298,7 @@ def _call(folder, lab, body, ticket):
             # A verified, tool-free public result can still be followed by a failed CLI shutdown.
             # Keep this request quarantined without freezing unrelated subscription work.
             transport_only = "answer_sha256" in receipt and receipt["transport"] != "ok"
-            if not transport_only:
+            if not transport_only and not _refused(receipt):
                 (lab / "CLAUDE_REVIEW_HOLD").touch(exist_ok=True)
             reason = str(exc) if isinstance(exc, _Rejected) else type(exc).__name__
             publish(

@@ -69,12 +69,7 @@ def verified(a, model):
     if usage.get("model") != model or not lab.dash.read(a / "experiment.md"):
         return False
     if model in claude.MODELS:
-        return (
-            usage.get("provider") == "claude-plan"
-            and usage.get("isUsingOverage") is False
-            and usage.get("status") == "allowed"
-            and usage.get("num_turns") == 1
-        )
+        return claude.valid_usage(usage, model)
     if usage.get("provider") == "google":
         return all(usage.get("tools", {}).get(k, 0) > 0 for k in ("command", "image", "read_file"))
     return (
@@ -532,7 +527,7 @@ def route_requests(r, jobs, states):
             for dst in builders:
                 if states[dst].get("status") != "running":
                     continue
-                note = base(r) / dst / f"review-{50+i}.md"
+                note = base(r) / dst / f"review-{50 + i}.md"
                 if not note.exists():
                     claude.publish(
                         note,
@@ -560,6 +555,15 @@ def route_requests(r, jobs, states):
                 "Preserve every locked study. No additional launch or execution of peer code.",
             )
             lab.record(f"Round {r} · {src} → {dst}", request[:1200], "Peer request")
+
+
+def game_available():
+    with (lab.cycle.LAB / "lease").open("a") as lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return lab.cycle.ensure_quiet()
 
 
 def tick(r, jobs, metrics):
@@ -647,7 +651,7 @@ def tick(r, jobs, metrics):
         if name == "field" and metrics["issues"] and not started_game(base(r) / name):
             failures.append("integrity hold")
             continue
-        if name == "field" and not started_game(base(r) / name) and not lab.cycle.ensure_quiet():
+        if name == "field" and not started_game(base(r) / name) and not game_available():
             continue
         if lab.active(lab.unit(r, name)):
             continue

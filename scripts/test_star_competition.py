@@ -44,7 +44,20 @@ def cycle(tmp_path, monkeypatch):
         if success:
             receipt = dict(model=model, provider="google", tools={"image": 1, "command": 1, "read_file": 1})
             if model in league.claude.MODELS:
-                receipt = dict(model=model, provider="claude-plan", status="allowed", isUsingOverage=False, num_turns=1)
+                receipt = dict(
+                    model=model,
+                    provider="claude-plan",
+                    status="allowed",
+                    isUsingOverage=False,
+                    num_turns=1,
+                    subscription="max",
+                    used_percent={"week": 1},
+                    effort="max",
+                    rateLimitType="seven_day",
+                    tools={},
+                    input_tokens=1,
+                    output_tokens=1,
+                )
             lab.cycle.save(a / "experiment.usage.json", receipt)
             (a / "experiment.md").write_text("Evidence from " + name + "\n" + "x" * 5000)
 
@@ -340,3 +353,10 @@ def test_teacher_handoff_is_never_loaded_from_a_symlink(cycle):
     memo.write_text("Unapproved teacher material")
     handoff.symlink_to(memo)
     assert "Unapproved teacher material" not in league.prompt(7, "field", cycle.jobs)
+
+
+def test_busy_game_lease_does_not_consume_field_attempt(cycle):
+    with (lab.cycle.LAB / "lease").open("a") as lease:
+        league.fcntl.flock(lease, league.fcntl.LOCK_EX)
+        assert not league.game_available()
+    assert league.game_available()

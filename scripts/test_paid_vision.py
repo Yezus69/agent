@@ -400,3 +400,20 @@ def test_ambiguous_turn_requires_hold(trial, part):
     assert not (trial.folder / "receipt.json").is_file()
     assert (trial.lab / "CLAUDE_REVIEW_HOLD").exists()
     assert all("private" not in p.read_text() for p in trial.folder.iterdir())
+
+
+@pytest.mark.parametrize("unsafe", [False, True])
+def test_verified_refusal_quarantined_without_another_request(trial, unsafe):
+    trial.msg.update(stop_reason="refusal")
+    trial.result.update(is_error=True, result="private refusal", stop_reason="refusal")
+    if unsafe:
+        trial.meter["isUsingOverage"] = True
+    with pytest.raises(RuntimeError, match="No replay"):
+        trial.run()
+    assert (trial.lab / "CLAUDE_REVIEW_HOLD").exists() == unsafe
+    assert not (trial.folder / "receipt.json").exists()
+    assert not (trial.folder / "answer.txt").exists()
+    before = trial.calls.call_count
+    with pytest.raises(RuntimeError):
+        trial.run()
+    assert trial.calls.call_count == before
