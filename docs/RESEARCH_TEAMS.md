@@ -71,6 +71,20 @@ and what evidence would overturn that interpretation. Never request a route or c
    from the two independent reviews in its annotation format. A diagnostic narrative requires separate
    verification. No teacher judgement establishes causation or earns a reward by itself.
 
+For an active movement trial, show the same manual goal across different approaches. Include both
+the consequence and the next opportunity to respond. [The action update](../scripts/learn_approach.py)
+can use six signed retrospective estimates over 24 consecutive observations. Ask for visible object
+evidence in the first picture only. Missing evidence and unjudgeable outcomes are explicit abstentions.
+Never ask for a future input. The [player](../couch/brain/approach.py) learns an object query and the
+estimated change in access for a candidate action. It uses a camera-relative ray, relative monocular
+depth and the motion components along and across the ray. This model assumes a camera-relative stick
+as described by the manual. It has no estimate of what lies behind an occluder.
+
+Freeze the weights before collecting matched attempts. Apply the learned change before drawing the
+action. Check the first difference in transmitted controls against the same preceding observations,
+random draws and initial policy. Report the unmodified player, the true update and shuffled outcomes
+on every launch. Keep the recorded outcome separate from a model's estimate of progress.
+
 ## Reading the campaign
 
 The [dashboard](http://100.126.86.116:8765/) shows the roster and recoveries. Use the owner's
@@ -102,8 +116,10 @@ independent acceptance and evidence-bound rejection.
 - `agent-stars-watch.timer` checks work locally about every 30 seconds. `agent-stars-watch.service`
   uses a nonblocking supervisor lock. Job services have separate memory limits. The worker logs,
   `state.json` and `watch.json` distinguish active work, waiting, retries and unresolved failures.
-- Claude Fable and Opus use single, tool-free Max research turns with explicit model checks,
-  separate locks, capacity checks and receipts. The old tool-enabled Claude hold stays in place.
+- Claude Fable and Opus request a single tool-free Max research turn. The CLI can report additional
+  turns. Preserve the reported count and verify completion, model identity, subscription, usage,
+  permissions and absence of tools before accepting a response. An isolated, verified Sonnet refusal
+  supplies no training data and does not halt unrelated jobs. The old tool-enabled Claude hold stays in place.
   Max preflight is a reserve check. Account credit settings are unchanged. Neon uses the signed-in
   Google plan with credits disabled. It implements, tests and audits in isolated workspaces. Model
   calls for research are separate from the player's inference.
