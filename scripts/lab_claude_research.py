@@ -86,6 +86,12 @@ def run(folder, prompt, work, root, timeout, model):
         if not opt_in.is_file() or opt_in.is_symlink() or hold.exists():
             raise RuntimeError("Claude subscription review unavailable")
 
+    def save_answer(answer):
+        # This is outside STAR_LAB. Only a verified delivery can reach a worker or the dashboard.
+        archive = lab / "review-archive" / folder.relative_to(base)
+        archive.mkdir(parents=True, exist_ok=True, mode=0o700)
+        publish(archive / "answer.txt", answer)
+
     def mark():
         check()
         item = dict(type="agent_message", phase="commentary", text="Examining the evidence on the Claude subscription.")
@@ -105,7 +111,13 @@ def run(folder, prompt, work, root, timeout, model):
         try:
             check()
             reply = lab_peers.review(
-                "claude-plan", text, usage, research_model=model, before_request=mark, timeout=timeout
+                "claude-plan",
+                text,
+                usage,
+                research_model=model,
+                before_request=mark,
+                timeout=timeout,
+                save_answer=save_answer,
             )
         except RuntimeError as exc:
             requested = stream.exists()

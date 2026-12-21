@@ -62,7 +62,11 @@ issues and evidence separate from instructions. The director can use a numbered 
 in an active builder's directory before a study is locked. Never change a locked protocol.
 
 Each job has independent state, `attempt-NN` directories, original public responses and receipts.
-The original provider response is preserved without a prose-length requirement. Delivery recovery
+For guarded Claude jobs, a returned public final answer is copied to
+`runs/lab/autonomy/review-archive` before checking the receipt. The archive is outside the teams'
+workspace and cannot supply a result to the supervisor. It contains no reasoning stream or tool log.
+A rejected receipt records the failing check. A process interrupted before a final answer arrives
+may leave no response to recover. Only verified deliveries go to the team. Delivery recovery
 precedes any retry. The canonical experiment report and usage are published once. A failed attempt
 may get one recovery. The old attempts remain. When gameplay already started, automatic field
 recovery can only inspect it and produce a report in a fresh directory. It gets no executable.

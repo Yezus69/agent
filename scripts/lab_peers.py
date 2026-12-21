@@ -14,6 +14,28 @@ RESEARCH_MODELS = ("claude-fable-5-2", "claude-opus-5-5")
 MAX_USED_PERCENT = 75
 
 
+def preserve_final(stream, save):
+    """Only keep the provider's public final text. Never store intermediate events."""
+    if not save or not stream:
+        return
+    for line in stream.splitlines():
+        try:
+            event = json.loads(line)
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(event, dict) or event.get("type") != "result":
+            continue
+        answer = event.get("result")
+        if (
+            event.get("subtype") == "success"
+            and not event.get("is_error")
+            and isinstance(answer, str)
+            and answer.strip()
+        ):
+            save(answer)
+            return
+
+
 def failure_receipt(stream):
     """Record only allowlisted operational fields, never raw CLI output or credentials."""
     details = {}
@@ -113,15 +135,25 @@ def allowance(binary, env, model=None):
     return reserve(screen)
 
 
-def review(provider: str, prompt: str, usage: dict, *, research_model=None, before_request=None, timeout=IDLE_SECONDS):
+def review(
+    provider: str,
+    prompt: str,
+    usage: dict,
+    *,
+    research_model=None,
+    before_request=None,
+    timeout=IDLE_SECONDS,
+    save_answer=None,
+):
     if provider not in ("claude", "claude-plan") or not prompt.strip():
         raise RuntimeError("Invalid reviewer or empty prompt")
     if research_model is not None and (provider != "claude-plan" or research_model not in RESEARCH_MODELS):
         raise RuntimeError("Unsupported Claude research model")
     try:
         with tempfile.TemporaryDirectory() as directory:
-            return _review(provider, prompt, directory, usage, research_model, before_request, timeout)
-    except subprocess.TimeoutExpired:
+            return _review(provider, prompt, directory, usage, research_model, before_request, timeout, save_answer)
+    except subprocess.TimeoutExpired as exc:
+        preserve_final(exc.stdout, save_answer)
         raise RuntimeError(f"{provider} review timed out") from None
     except OSError:
         raise RuntimeError(f"{provider} CLI unavailable") from None
@@ -129,7 +161,9 @@ def review(provider: str, prompt: str, usage: dict, *, research_model=None, befo
         raise RuntimeError(f"{provider} invalid CLI output") from None
 
 
-def _review(provider, prompt, directory, usage, research_model=None, before_request=None, timeout=IDLE_SECONDS):
+def _review(
+    provider, prompt, directory, usage, research_model=None, before_request=None, timeout=IDLE_SECONDS, save_answer=None
+):
     model = research_model or MODEL
     binary = Path.home() / ".local/bin/claude"
     env = {k: os.environ[k] for k in ("HOME", "USER", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if k in os.environ}
@@ -154,6 +188,8 @@ def _review(provider, prompt, directory, usage, research_model=None, before_requ
             encoding="utf-8",
             timeout=timeout if "--print" in args else 20,
         )
+        if "--print" in args:
+            preserve_final(proc.stdout, save_answer)
         if proc.returncode:
             if "--print" in args:
                 receipt = failure_receipt(proc.stdout)
@@ -238,10 +274,25 @@ def _review(provider, prompt, directory, usage, research_model=None, before_requ
     reply = result.get("result")
     if not success or result.get("is_error") or not isinstance(reply, str) or not reply.strip():
         raise RuntimeError(f"{provider} did not complete review")
-    if info.get("isUsingOverage") is not False or result.get("num_turns") != 1 or result.get("permission_denials"):
-        raise RuntimeError("Claude usage could not be verified")
-    if guarded and set(result.get("modelUsage", {})) != {model}:
-        raise RuntimeError("Claude usage could not be verified")
+    turns = result.get("num_turns")
+    denied = result.get("permission_denials", [])
+    billing = result.get("modelUsage")
+    matches = isinstance(billing, dict) and set(billing) == {model}
+    if research_model:
+        usage.update(
+            num_turns=turns if type(turns) is int else None,
+            denial_count=len(denied) if isinstance(denied, list) else None,
+            billing_model_matches=matches,
+            rate_verified=info.get("isUsingOverage") is False,
+        )
+    if info.get("isUsingOverage") is not False:
+        raise RuntimeError("Missing Claude no-overage confirmation")
+    if guarded and not matches:
+        raise RuntimeError("Claude billing model mismatch")
+    if type(turns) is not int or turns != 1:
+        raise RuntimeError("Unexpected Claude turn count")
+    if not isinstance(denied, list) or denied:
+        raise RuntimeError("Claude permission denial or malformed permission receipt")
     info.update({k: v for k, v in result.get("usage", {}).items() if k.endswith("_tokens") and type(v) is int})
     if research_model:
         info.update(effort=effort, tools={}, num_turns=1)

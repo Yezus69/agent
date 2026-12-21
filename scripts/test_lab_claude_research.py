@@ -210,3 +210,50 @@ def test_nonzero_exit_keeps_only_usage_and_error_class(team):
     assert "Proposal" not in receipt and "private" not in receipt
     assert json.loads(receipt)["receipt"]["output_tokens"] == 3201
     assert not (team.folder / "experiment.delivery.json").exists()
+
+
+@pytest.mark.parametrize(
+    "bad,reason,turns,denials",
+    [
+        (dict(num_turns=3), "turn count", 3, 0),
+        (dict(num_turns=None), "turn count", None, 0),
+        (dict(permission_denials=["private"]), "permission denial", 1, 1),
+        (dict(modelUsage={"other": {}}), "billing model mismatch", 1, 0),
+    ],
+)
+def test_rejected_final_answer_survives_without_becoming_research(team, bad, reason, turns, denials):
+    team.result.update(bad)
+    with pytest.raises(RuntimeError, match=reason):
+        team.run()
+    receipt = json.loads((team.folder / "experiment.error.json").read_text())["receipt"]
+    assert receipt["num_turns"] == turns and receipt["denial_count"] == denials
+    assert receipt["rate_verified"] and receipt["isUsingOverage"] is False
+    assert receipt["billing_model_matches"] == ("modelUsage" not in bad)
+    (saved,) = (team.lab / "review-archive").rglob("answer.txt")
+    assert saved.read_text() == team.result["result"]
+    assert "private" not in saved.read_text() and "private" not in str(receipt)
+    assert not (team.folder / "experiment.delivery.json").exists()
+    assert not (team.folder / "experiment.md").exists()
+    assert not (team.folder / "evidence/findings.md").exists()
+    assert (team.lab / "CLAUDE_REVIEW_HOLD").is_file()
+    assert team.invoke.call_count == 2
+
+
+def test_public_result_saved_before_validation_even_with_a_bad_stream(team):
+    run = team.invoke.side_effect
+
+    def malformed(cmd, **kwargs):
+        response = run(cmd, **kwargs)
+        if "--print" in cmd:
+            response.stdout = "bad-event\n" + response.stdout
+        return response
+
+    team.invoke.side_effect = malformed
+    with pytest.raises(RuntimeError):
+        team.run()
+    (saved,) = (team.lab / "review-archive").rglob("answer.txt")
+    assert saved.read_text() == team.result["result"]
+    assert "private" not in saved.read_text()
+    assert not (team.folder / "experiment.delivery.json").exists()
+    assert not (team.folder / "experiment.md").exists()
+    assert (team.lab / "CLAUDE_REVIEW_HOLD").exists()
