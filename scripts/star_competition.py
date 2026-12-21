@@ -421,10 +421,12 @@ def status_rows(r, jobs):
         a = attempt(d, num)
         feed = lab.dash.Feed()
         feed.poll(a / "experiment.jsonl")
-        progress = lab.dash.public(feed.messages[-1]) if feed.messages else ""
+        updates = (msg for msg in reversed(feed.messages) if not msg.startswith(("Neon requested", "Neon started")))
+        progress = lab.dash.public(next(updates, ""))
         output = program.excerpt(d / "experiment.md", 24000)
         issue = s.get("issue", "")
         status = s.get("status", "queued")
+        usage = lab.dash.data(d / "experiment.usage.json") if status == "finished" else {}
         title = (
             job["track"]
             if job["kind"] in ("proposal", "challenge", "build")
@@ -442,6 +444,8 @@ def status_rows(r, jobs):
                 round=r,
                 title=title,
                 model=program.LABELS.get(model, model),
+                outputTokens=usage.get("output_tokens"),
+                effort=usage.get("effort"),
                 status=status,
                 attempt=max(1, num),
                 retryAt=s.get("retryAt"),

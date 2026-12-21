@@ -321,6 +321,7 @@ function campaignInfo(t){
   modal.dataset.job=jobKey(t);
   root.append(el('p','muted',[t.model,'Round '+t.round,campaignLabel[t.status],t.attempt>1&&'Attempt '+t.attempt,t.last&&date(t.last,true)].filter(Boolean).join(' · ')));
   if(t.issue)root.append(el('p','warn',plain(t.issue)));
+  if(t.outputTokens)root.append(label([t.effort&&t.effort+' effort',t.outputTokens.toLocaleString()+' output tokens reported by provider'].filter(Boolean).join(' · ')));
   if(t.status==='retrying'&&t.retryAt)root.append(el('p','warn','Next retry · '+date(t.retryAt,true)));
   const inputs=jobInputs(t);
   if(inputs.length){
@@ -429,7 +430,7 @@ function campaign(c){
   text('campaignPurpose',c.purpose);
   text('campaignPhase',c.phase||'Current experiment');
   $('campaignState').replaceChildren(campaignTag(c.status));
-  const counts=[['Saved stars',c.verifiedStars??'Pending'],['Candidates',c.candidateStars??'Pending'],
+  const counts=[['Saved stars',c.verifiedStars??'Pending'],['Candidates',c.candidateStars??(parallel?'None':'Pending')],
     ['Starts',c.starts.toLocaleString()],['Play hours',c.hours.toFixed(1)]];
   $('campaignStats').replaceChildren(...counts.map(([title,value])=>{
     const item=el('div');

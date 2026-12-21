@@ -209,7 +209,11 @@ def snapshot():
         purpose=PURPOSE,
         status=status,
         decision=dash.public(decision),
-        updated=max([dash.stamp(BASE / "plan.md"), *[t["last"] for t in teams]]),
+        updated=max(
+            dash.stamp(BASE / "plan.md"),
+            dash.stamp(folder(r, "lead") / "debrief.md"),
+            dash.stamp(folder(r, "field").parent / "decision.md"),
+        ),
         next=next_at,
         round=r,
         topology="competition" if jobs else "legacy",
