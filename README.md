@@ -17,6 +17,13 @@ something goes wrong. The game lets us investigate parts of that problem cheaply
 4. See [research teams](docs/RESEARCH_TEAMS.md) for the current organization. The [research history](docs/STATE.md)
    includes retired architectures and earlier protocols.
 
+## Earlier experiments
+
+The retired Lumine and NitroGen player, earlier teacher scripts and six-hour review scheduler
+are preserved at commit `6e926fe7`. The workstation also has a [verified source snapshot](runs/lab/source-archive/6e926fe7/).
+Historical reports describe the code used at the time. See [campaign operations](docs/RESEARCH_TEAMS.md#operations)
+for the current process.
+
 ## Tests
 
 ```bash

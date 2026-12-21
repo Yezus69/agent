@@ -431,7 +431,7 @@ def research_teams(period):
         if team["status"] == "finished" and name in summaries:
             team["summary"] = reviewed_summary(shift.BASE, shift.BASE / name / "evidence/findings.md", summaries[name])
     reviews = []
-    for i in range(7):
+    for i in range(shift.REVIEW_COUNT + 1):
         folder = shift.BASE / (f"check{i}" if i else "kickoff")
         if folder.is_symlink():
             continue
@@ -453,19 +453,12 @@ def research_teams(period):
                     time=stamp(folder / "review.md"),
                 )
             )
-    next_at = next((t for t in shift.SLOTS if t > time.time()), None)
-    if (
-        external(["systemctl", "--user", "is-active", "agent-family-review.timer"]) != "active"
-        or (shift.BASE / "STOP").exists()
-    ):
-        next_at = None
-    checking = external(["systemctl", "--user", "is-active", "agent-family-review.service"]) in ("active", "activating")
     return dict(
         teams=teams,
         reviews=reviews,
-        next=next_at,
-        checking=checking,
-        total=len(shift.SLOTS),
+        next=None,
+        checking=False,
+        total=shift.REVIEW_COUNT,
         comparison=paired_outcomes(shift.BASE),
         campaign=star_campaign.snapshot() if LAB == star_campaign.cycle.LAB else None,
     )

@@ -206,6 +206,51 @@ def started_game(d):
     return any(any(evidence.rglob(key)) for key in ("run.json", "inputs.npy", "sims"))
 
 
+# Workers get the active learning interfaces. Historical players and provider clients stay on the host.
+WORKSPACE_FILES = (
+    "AGENTS.md",
+    "README.md",
+    "pyproject.toml",
+    "lab",
+    "docs/FAILED.md",
+    "docs/INDEPENDENT_LEARNING.md",
+    "docs/RESEARCH_TEAMS.md",
+    "docs/BLANK_SKILLS.md",
+    "couch/__init__.py",
+    "couch/adapter",
+    "couch/agent",
+    "couch/configs",
+    "couch/perception",
+    "couch/brain/__init__.py",
+    "couch/brain/action_feedback.py",
+    "couch/brain/agency.py",
+    "couch/brain/approach.py",
+    "couch/brain/capability_graph.py",
+    "couch/brain/consequences.py",
+    "couch/brain/discovery.py",
+    "couch/brain/indicators.py",
+    "couch/brain/landmark.py",
+    "couch/brain/motor_probe.py",
+    "couch/brain/scene_feedback.py",
+    "couch/brain/scene_reader.py",
+    "couch/brain/skill_inventory.py",
+    "couch/brain/task_brief.py",
+    "couch/brain/transition_inquiry.py",
+    "couch/brain/tri_eye.py",
+    "scripts/prepare_effects.py",
+    "scripts/learn_consequences.py",
+    "scripts/skill_replay.py",
+    "scripts/discovery_replay.py",
+    "scripts/verify_practice.py",
+    "scripts/blank_practice.py",
+    "scripts/star_practice.py",
+    "scripts/star_evidence.py",
+    "scripts/distill_scenes.py",
+    "scripts/audit_lumine2_h2.py",
+    "scripts/film.py",
+)
+
+
 def workspace(r, name):
     """Fresh minimal tree per team. Preserve partial work for recovery in the same round."""
     path = lab.WORK / f"stars-{r:04}-{name}" / "agent"
@@ -215,45 +260,9 @@ def workspace(r, name):
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         copy = Path(tmp) / "source"
         copy.mkdir()
-        names = (
-            subprocess.check_output(
-                [
-                    "git",
-                    "ls-files",
-                    "-z",
-                    "AGENTS.md",
-                    "README.md",
-                    "docs/FAILED.md",
-                    "docs/INDEPENDENT_LEARNING.md",
-                    "docs/RESEARCH_TEAMS.md",
-                    "docs/BLANK_SKILLS.md",
-                    "couch",
-                    *(
-                        "scripts/" + file + ".py"
-                        for file in (
-                            "prepare_effects",
-                            "learn_consequences",
-                            "skill_replay",
-                            "discovery_replay",
-                            "verify_practice",
-                            "blank_practice",
-                            "star_practice",
-                            "star_evidence",
-                            "distill_scenes",
-                            "audit_lumine2_h2",
-                            "film",
-                        )
-                    ),
-                    "lab",
-                    "pyproject.toml",
-                ],
-                cwd=lab.ROOT,
-            )
-            .decode()
-            .split("\0")
-        )
-        for rel in names:
-            if not rel or rel.startswith("couch/tests/test_"):
+        names = subprocess.check_output(["git", "ls-files", "-z", "--", *WORKSPACE_FILES], cwd=lab.ROOT)
+        for rel in names.decode().split("\0"):
+            if not rel:
                 continue
             src = lab.ROOT / rel
             if src.is_file() and src.resolve() == src:

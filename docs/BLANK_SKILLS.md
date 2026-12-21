@@ -134,3 +134,10 @@ The separate experimental selector in `couch/brain/transition_inquiry.py` ranks 
 hypotheses by the estimated chance of reaching the precursor, what the outcome could enable
 under the request and expected information gain. Unit tests cover reordering, missing support and
 failure feedback. This selector was absent from the trials above.
+
+## Round 7 gameplay
+
+The [independent first read](../runs/lab/stars/blank01/round-0007/audit/evidence/first_read.md)
+found one entry the field report missed. In [the recording](../runs/lab/stars/blank01/round-0007/audit/evidence/first_read_sheets/detail_pilot_joint_s7_4100_4790.jpg),
+Mario drowned, respawned on the bridge, then entered the lobby. Across the 72 comparison starts
+(24 per arm), no player entered before dying or earned a star. The six training starts were separate.

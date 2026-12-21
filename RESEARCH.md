@@ -1,10 +1,10 @@
-# Can our agent learn faster from its own experiments?
+# Archived research direction, December 17
 
-**This checkout runs the supervisor.** Read the [live research direction and assignment](/home/yezus/.codex/worktrees/research-loop/agent/RESEARCH.md) on `codex/research-loop` and the [operating instructions](docs/AUTONOMY.md) before starting work. The assignment below is historical.
+The [current campaign](docs/RESEARCH_TEAMS.md) uses the blank-save protocol. The assignment below belongs to the earlier research cycle.
 
 **Research direction · 17 December 2026 · Evidence through R1146 / D122**
 
-[Charter](AGENTS.md) · [Current assignment](#current-assignment) · [Decision record](lab/decisions.jsonl) · [Measured failures](docs/FAILED.md)
+[Charter](AGENTS.md) · [Archived assignment](#archived-assignment) · [Decision record](lab/decisions.jsonl) · [Measured failures](docs/FAILED.md)
 
 **Change the target of the experiment.** [R1145](runs/lab/repair/20261217/ORIGIN.md) rightly stopped before ranking edits. My first assignment assumed reproducing the old jump was a useful prerequisite. [Following the attempts beyond the review clips](runs/lab/review/20261217/continuations.mp4) exposed the weakness of that assumption. Six attempts from two approaches missed both prescribed movements yet reached an upper path, then fell back. The three that looked most like the jump stayed below during that interval. We still do not know whether a different movement beats retiming or whether this path helps win.
 
@@ -90,7 +90,7 @@ For each reserved objective, fix the brief, allowed priors, starting file, horiz
 
 Pair fresh effective seeds across arms, randomize order and verify actual histories. Separate training, selection and exam groups by whole launch families, including descendants. Report counts, paired differences and uncertainty across independent files, training runs and objectives as appropriate. Frames, retries and partitions are not independent samples. Report elapsed time, simulated and real body-hours, GPU-hours, local and paid calls per body-hour, dollars, operator interventions, frame-to-pad p50/p95/max, stale frames and missed deadlines. Verify native delivery after play and reproduce decisions from pixels. Never expose hidden disturbances, native logs or seed IDs to the learner. Inspect films of successes, failures and controls before interpreting scores.
 
-## Current assignment
+## Archived assignment
 
 **Can the player find an opportunity in its own failed attempts and learn to use it before it disappears?** Test one decision in the same race. My prediction is that the player can discover a repeatable arrival followed by loss of access, then learn a movement that enables a further action. The strongest cheap rival is simply to stop issuing the old commands. A pause that prevents a fall may still leave the player unable to do anything useful.
 

@@ -14,7 +14,10 @@ In [the interview](https://www.youtube.com/watch?v=Ghu6Od2nCuA&t=3450s), Katelyn
 4. Record who got which evidence, which prediction changed and what happened under matched interventions. Give other investigators the contradictory evidence, including failures. If two agents would always make the same choice, consider spending the next budget on creating a missing option or finding an observation that might distinguish them.
 5. Test the integrated decision against an equally resourced individual, the best contributor and simple pooling. Charge all observations, new attempts, compute and reviewer calls. A change that only lowers latency can still be economically useful. Report latency separately from decision quality.
 
-[Routing](../scripts/lab_routes.py) implements the lead's choice of zero or more fresh investigations or targeted consultations with active ones. The seats enforce real resource limits and isolate writes. A fresh analyst can inspect every relevant record. The initial packet avoids priming them with the lead's favored answer. Independent prediction is a process instruction, not a guarantee of statistical independence. A bounded [hourly supervisor](../scripts/lab_shift.py) records the requests and deliveries and checks the lease, lock, spending reserve and evidence. It does not automatically retry failed studies.
+The December travel study used six hourly reviews. Its [archive reader](../scripts/lab_shift.py)
+keeps the original questions and delivery records available on the dashboard. The current
+[competition supervisor](../scripts/star_competition.py) routes requests among the
+[research teams](RESEARCH_TEAMS.md).
 
 ## Applying it to a single player
 

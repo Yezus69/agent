@@ -1,6 +1,8 @@
 # Unattended research on the workstation
 
-The research line lives in `~/.codex/worktrees/research-loop/agent`, branch `codex/research-loop`. The supervisor runs from `~/agent`. Only the research branch advances. The owner decides when to integrate and push. Keep the main checkout on a revision with the reviewed supervisor. Do not edit the research worktree or run a competing game or timing test during a cycle.
+The [blank-save campaign](RESEARCH_TEAMS.md) runs from this checkout through
+[star_watch.py](../scripts/star_watch.py). See [campaign operations](RESEARCH_TEAMS.md#operations)
+for controls. The earlier cycle supervisor and travel study have separate records.
 
 ## Live dashboard
 
@@ -14,7 +16,9 @@ The activity feed refreshes every eight seconds on visible pages. The gallery li
 
 For a new installation, place the dashboard unit in `~/.config/systemd/user/`, reload the user manager and enable it. On a machine without Tailscale, omit `--tailnet` from the dashboard command to use loopback only.
 
-## See or interrupt work
+## Earlier research cycles on codex/research-loop
+
+These commands apply only to the earlier timer and its separate research worktree. The D157 audit hold remains in place.
 
 From `~/agent` use `python3 scripts/lab_cycle.py status`. The [status](../runs/lab/autonomy/status.json) points to the current folder. The [latest digest](../runs/lab/autonomy/latest.md) appears after the first completed decision. Each folder keeps the assignment, peer advice, stage logs and usage, evidence, audit and director's summary. The current scientific question is in the research worktree's RESEARCH.md.
 
@@ -23,7 +27,7 @@ From `~/agent` use `python3 scripts/lab_cycle.py status`. The [status](../runs/l
 - To disable new starts, run `systemctl --user disable --now agent-research.timer`. To halt the running cycle as well, stop only `agent-research.service`. This interrupts its own process group and leaves its evidence for inspection.
 - For startup problems see `journalctl --user -u agent-research.service -n 40`. An interrupted or held cycle blocks replay. Inspect its last state, logs, active PIDs, budget and uncommitted changes before intervening. Preserve every attempt. Never reset the checkout to make the check pass. After deliberate recovery, record a recovery note and the reconciled commit in that cycle's state.json and mark its stage complete. Check both ledgers before re-enabling the timer.
 
-## How work advances
+## How the earlier supervisor handled a cycle
 
 An interrupted preparation can continue in the same cycle only after manual review confirms zero game launches, no lock, no sealed source, no active worker and a complete methods review. Preserve the original inputs, partial drafts, CLI logs, state and entire evidence directory under `interrupted/` in that cycle. Leave the original methods critique in place and provide the correction in `prelock.md`. Record the reason, zero starts, current draft and review hashes in the cycle state's `recovery` record. The explicit `resume preparation` stage invokes the eligibility checks and [verification](../scripts/lab_cycle.py) before a fresh implementation session on the same draft with empty evidence storage. It never occurs automatically on failure. Preserve and report both sessions and all costs. Once locked or launched, a study is ineligible.
 
@@ -91,17 +95,11 @@ A completed HOLD audit can stop a cycle before a result commit exists. Leave the
 
 ## Six-hour workstation review · 20–21 December 2026
 
-The owner requested a local research team and hourly oversight while traveling with the laptop closed. The independent campaign uses the workstation's existing user manager and signed-in plans. It never releases the prior D157 hold. [The review timer](../scripts/systemd/agent-family-review.timer) has six absolute UTC events starting on December 20 at 21:39 and ending on December 21 at 02:39. The last event reports only. The field worker may still be finishing a bounded trial at that time.
-
-[The supervisor](../scripts/lab_shift.py) sends public progress and findings to a short, tool-free Astra review. At 60% weekly usage or when the meter or lead is unavailable it uses a separate guarded Neon review. Claude Fable 5.2 contributed the initial research critique via the signed-in Max plan. Neon Extra High runs the experiments. Only the field team holds the live game lease. The lead can request a joint follow-up, up to four distinct offline investigations, or a specific exchange with an active team. It can leave roles unused. See [the decision process](AGENT_TOPOLOGY.md). The last check cannot start new agents. A missing report or receipt blocks the affected handoff. Preserve the active experiment's lock and all failed results.
-
-See [campaign instructions and receipts](../runs/lab/situated/20261220/travel/) and the private workstation dashboard. Team cards show public reports, command counts and image checks. They do not establish success. Only a deliberately published game clip can enter the private gallery through the shift supervisor. Set the file `runs/lab/situated/20261220/travel/STOP` to stop further reviews and dispatches without interrupting a trial. To see the next check, run `systemctl --user list-timers agent-family-review.timer`. This is a finite series. To remove the expired schedule use `systemctl --user disable --now agent-family-review.timer`.
+The travel study finished its six scheduled reviews. Its launcher and timer definitions are
+archived at commit `6e926fe7`. The [dashboard reader](../scripts/lab_shift.py) still reads the
+[original reports and receipts](../runs/lab/situated/20261220/travel/).
 
 The field pilot stopped after its three batches when memory was exhausted. The original evidence remains incomplete. An [independent audit](../runs/lab/situated/20261220/travel/field-audit/README.md), a [separate diagnostic](../runs/lab/situated/20261220/travel/incident/closeout.md) and an explicit review by the lead closed the failure. Only that exact sealed record and a finished, separately authorized joint2 successor allow further field work. No other failure inherits this exception.
-
-The next lead receives team-specific requests and chooses which investigations can improve the next decision. Each reviewer has access to relevant evidence on demand. Reviewed hypotheses are advisory. Review summaries and actual delivery records appear on the private dashboard. While there is less space left than the 100 GB allowance of a single new field job, the reviewer can discard three named temporary video copies only after confirming the originals remain identical byte for byte by SHA-256. Unique runs, checkpoints, save files, logs and the underlying recordings remain intact.
-
-During review four, one Neon team owns the real game. Three other teams use archived practice to check causal attribution, acquire a new skill after reaching an opportunity, and test transfer across approaches. Each analyst records an independent prediction before consulting the assigned Claude critique. Opus reviews attribution and transfer separately. Fable challenges how the learner could discover a useful action it has never seen succeed. The fourth offline worker tests Fable’s proposal on existing recordings. It checks whether a change remains visible when the player returns to a similar viewpoint, and whether that evidence helps predict useful outcomes. The short reviews run one at a time on the Max plan. A failure receipt retains the exit code, recognized error category, available token counts and overage indicator. It omits the raw CLI stream.
 
 The dashboard publishes a critique only with a matching model and an allowed subscription receipt that confirms no overage. “Review posted” means a pointer was written for the assigned analyst. Check that analyst's report for evidence of use. The next lead sees assignments added after dispatch, the verified critiques, and independent checks in `incident/field-review.md`. Compare predictions with results. Treat an after-the-fact analysis as exploratory and preserve the original experiment and its outcome definitions.
 
