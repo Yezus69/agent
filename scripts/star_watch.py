@@ -46,16 +46,76 @@ Omit unnecessary specialists; an empty object is fine. No private reasoning."""
 
 
 def plan_from(text):
-    answer = json.loads(text.strip().removeprefix("```json").removesuffix("```"))
+    text = text.strip()
+    if text.startswith("```") and text.endswith("```"):
+        text = text[3:-3].strip()
+        if text[:4].lower() == "json":
+            text = text[4:]
+    answer = json.loads(text)
     if not isinstance(answer, dict):
         raise ValueError("expected a decision object")
     specialists = answer.get("specialists", {})
     if not isinstance(specialists, dict) or not set(specialists) <= set(lab.ROLES) - {"field"}:
         raise ValueError("unknown destination")
     for value in [answer["decision"], answer["field"], *specialists.values()]:
-        if not isinstance(value, str) or not 0 < len(value.strip()) <= 2400:
+        if not isinstance(value, str) or not value.strip():
             raise ValueError("invalid research question")
     return dict(decision=answer["decision"], questions={"field": answer["field"], **specialists})
+
+
+def _verified(source, usage):
+    if not isinstance(usage, dict) or type(usage.get("output_tokens")) is not int or usage["output_tokens"] <= 0:
+        return False
+    if source == "claude":
+        rates = usage.get("used_percent")
+        return (
+            usage.get("provider") == "claude-plan"
+            and usage.get("model") in lab_peers.RESEARCH_MODELS
+            and usage.get("subscription") in ("max", "ultra")
+            and usage.get("status") == "allowed"
+            and usage.get("isUsingOverage") is False
+            and usage.get("rateLimitType") in ("five_hour", "seven_day")
+            and isinstance(rates, dict)
+            and "week" in rates
+            and all(type(v) is int and 0 <= v < lab_peers.MAX_USED_PERCENT for v in rates.values())
+        )
+    before = usage.get("before")
+    return (
+        usage.get("provider") == "agy"
+        and usage.get("model") in lab_council.MODELS.values()
+        and usage.get("credit_fallback") is False
+        and isinstance(before, dict)
+        and all(type(before.get(k)) in (float, int) and 0.25 <= before[k] <= 1 for k in ("gemini-weekly", "gemini-5h"))
+    )
+
+
+def _cached_reviews(directory):
+    for source in ("claude", "neon"):
+        answer = directory.absolute() / f"{source}.md"
+        receipt = directory.absolute() / f"{source}.usage.json"
+        try:
+            if any(p.resolve() != p or not p.is_file() or p.stat().st_nlink != 1 for p in (answer, receipt)):
+                continue
+            usage = json.loads(receipt.read_text())
+            if _verified(source, usage) and (text := lab.dash.public(answer.read_text().strip())):
+                yield source, usage["model"], text
+        except (OSError, ValueError, RuntimeError):
+            continue
+
+
+def recover_reviews(directory):
+    """Read full public reviews as untrusted evidence, including non-JSON prose."""
+    return {source: text for source, _, text in _cached_reviews(directory)}
+
+
+def recover_plan(directory):
+    """Decode an archived assignment for inspection only. Never dispatch it."""
+    for _, model, text in _cached_reviews(directory):
+        try:
+            return dict(plan_from(text), model=model)
+        except (KeyError, TypeError, ValueError, RecursionError):
+            continue
+    return None
 
 
 def send(r, source, kind, body, rows):
@@ -201,6 +261,13 @@ def check():
     base = lab.folder(r, "field").parent
     rows = {k: t for k in lab.ROLES if (t := lab.member(r, k))}
     plan = lab.dash.data(base / "plan.json")
+    review_dir = base / "synthesis"
+    decision = review_dir / "decision.json"
+    if not decision.exists() and review_dir.exists():
+        if recover_reviews(review_dir):
+            return {"pause": "Recovered archived reviews for the research teams. No legacy dispatch."}
+        if any(review_dir.glob("claude.*")) or any(review_dir.glob("neon.*")) or (review_dir / "closed").exists():
+            return {"error": "Unverified archived review. No duplicate model call."}
     if plan and (pending := set(plan["questions"]) - rows.keys()):
         if shutil.disk_usage(lab.ROOT).free < RESERVE or min(lab.neon.quota().values()) < 0.25:
             return {"pause": "Waiting for capacity"}
@@ -242,12 +309,8 @@ def check():
         return {"error": "Incomplete report from " + ", ".join(failed) + ". Preserve work for independent review."}
     if reason := can_launch():
         return {"pause": reason}
-    review_dir = base / "synthesis"
-    decision = review_dir / "decision.json"
     if not decision.exists():
         review_dir.mkdir(exist_ok=True)
-        if (review_dir / "closed").exists():
-            return {"error": "Lead assessment needs review. No duplicate model call."}
         (review_dir / "closed").touch(exist_ok=False)
         result, model = review(r, rows, metrics, review_dir)
         result["model"] = model

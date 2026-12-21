@@ -250,3 +250,112 @@ def test_review_includes_current_lead_evidence_only(board):
     note = watch.facts(2, {}, board.metrics)
     assert "Findings for 2." in note
     assert "Findings for 1." not in note and "samplecredential" not in note
+
+
+def archive_review(folder, source, text, **overrides):
+    receipts = {
+        "claude": dict(
+            provider="claude-plan",
+            model="claude-opus-5-5",
+            subscription="max",
+            used_percent={"week": 1},
+            status="allowed",
+            isUsingOverage=False,
+            rateLimitType="seven_day",
+            output_tokens=4121,
+        ),
+        "neon": dict(
+            provider="agy",
+            model="gemini-4-neon-high",
+            credit_fallback=False,
+            before={"gemini-weekly": 0.846, "gemini-5h": 0.84},
+            output_tokens=14032,
+        ),
+    }
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{source}.md").write_text(text)
+    (folder / f"{source}.usage.json").write_text(json.dumps(receipts[source] | overrides))
+
+
+def test_preserve_long_verified_reviews_and_recover_legacy_plan_without_side_effects(board):
+    folder = board.root / "round-0001/synthesis"
+    claude = json.dumps(dict(decision="D" * 2500, field="F" * 1854))
+    neon = json.dumps(dict(decision="D" * 2522, field="F" * 2563, specialists=dict(audit="A" * 3000)))
+    reviews = {"claude": "```json\n" + claude + "\n```", "neon": neon}
+    for name, body in reviews.items():
+        archive_review(folder, name, body)
+    (folder / "closed").touch()
+    prior = {p: p.read_bytes() for p in folder.iterdir()}
+    assert watch.recover_reviews(folder) == reviews
+    assert watch.recover_plan(folder) == dict(
+        model="claude-opus-5-5", decision="D" * 2500, questions={"field": "F" * 1854}
+    )
+    assert watch.plan_from(neon)["questions"] == {"field": "F" * 2563, "audit": "A" * 3000}
+    assert prior == {p: p.read_bytes() for p in folder.iterdir()}
+
+
+@pytest.mark.parametrize("closed", [False, True])
+@pytest.mark.parametrize("body", ["Some evidence. token=samplecredential", '{"decision":"memo","field":"old plan"}'])
+def test_cached_reviews_do_not_reissue_or_launch_legacy_jobs(board, closed, body):
+    lab.launch(1, "field", "Old study")
+    board.finish(1, "field")
+    folder = board.root / "round-0001/synthesis"
+    archive_review(folder, "neon", body)
+    if closed:
+        (folder / "closed").touch()
+    for _ in range(2):
+        assert "pause" in watch.check()
+    assert "samplecredential" not in watch.recover_reviews(folder)["neon"]
+    assert board.starts == [(1, "field")]
+    assert not (folder / "decision.json").exists()
+    board.review.assert_not_called()
+    watch.lab_peers.review.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "answer",
+    ["prose", "[]", "{}", '{"decision":"D","field":" "}', '{"decision":"D","field":"X","specialists":{"invalid":"E"}}'],
+)
+def test_invalid_plans_remain_evidence_and_a_later_valid_plan_is_usable(board, answer):
+    folder = board.root / "round-0001/synthesis"
+    archive_review(folder, "claude", answer)
+    assert watch.recover_reviews(folder) == {"claude": answer}
+    assert watch.recover_plan(folder) is None
+    archive_review(folder, "neon", '```\n{"decision":"D","field":"experiment"}\n```')
+    assert watch.recover_plan(folder)["questions"] == {"field": "experiment"}
+
+
+@pytest.mark.parametrize(
+    "provider,bad",
+    [
+        ("neon", dict(credit_fallback=True)),
+        ("neon", dict(model="other")),
+        ("neon", dict(before=None)),
+        ("claude", dict(isUsingOverage=True)),
+        ("claude", dict(subscription="unknown")),
+        ("claude", dict(output_tokens=0)),
+        ("claude", dict(used_percent={"week": 1, "session": 91})),
+    ],
+)
+def test_invalid_receipts_never_become_evidence_or_trigger_repeated_spend(board, provider, bad):
+    lab.launch(1, "field", "Completed")
+    board.finish(1, "field")
+    folder = board.root / "round-0001/synthesis"
+    archive_review(folder, provider, '{"decision":"D","field":"F"}', **bad)
+    assert not watch.recover_reviews(folder)
+    assert watch.recover_plan(folder) is None
+    assert "error" in watch.check()
+    assert board.starts == [(1, "field")]
+    board.review.assert_not_called()
+    watch.lab_peers.review.assert_not_called()
+
+
+def test_archived_reviews_cannot_import_symlinks_or_corrupt_files(board):
+    folder = board.root / "round-0001/synthesis"
+    archive_review(folder, "neon", "secret")
+    (folder / "neon.md").rename(board.root / "elsewhere.md")
+    (folder / "neon.md").symlink_to(board.root / "elsewhere.md")
+    archive_review(folder, "claude", "secret")
+    (folder / "claude.usage.json").write_text("{")
+    assert not watch.recover_reviews(folder)
+    assert watch.recover_plan(folder) is None
