@@ -291,3 +291,19 @@ def test_requests_reach_named_peers_only_once(cycle):
     assert len(notes) == 1 and notes[0].parent.name == "build-practice"
     assert "build-open" in notes[0].read_text() and not cycle.calls
     assert len(lab.timeline()) == 1
+
+
+def test_completed_findings_reach_late_builders_without_another_call(cycle):
+    states = {k: dict(status="queued") for k in cycle.jobs}
+    for k in cycle.jobs:
+        (cycle.base / k / "evidence").mkdir(parents=True)
+    states["build-belief"]["status"] = "finished"
+    states["proposal-transfer"]["status"] = "running"
+    states["audit"]["status"] = "running"
+    states["build-transfer"]["status"] = "running"
+    for _ in range(2):
+        league.route_requests(7, cycle.jobs, states)
+    (pointer,) = cycle.base.glob("*/review-*.md")
+    assert pointer.parent.name == "build-transfer"
+    assert "build-belief/experiment.md" in pointer.read_text()
+    assert not cycle.calls
