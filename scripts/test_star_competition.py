@@ -277,3 +277,17 @@ def test_recovered_field_does_not_accept_a_partial_candidate(cycle):
     direction = (league.base(8) / "decision.md").read_text()
     assert "Field handoff incomplete" in direction and "No promotion" in direction
     assert not cycle.calls
+
+
+def test_requests_reach_named_peers_only_once(cycle):
+    states = {k: dict(status="running") for k in cycle.jobs}
+    for k in cycle.jobs:
+        (cycle.base / k / "evidence").mkdir(parents=True)
+    source = cycle.base / "build-open/evidence"
+    (source / "request.md").write_text("For build-practice only. Do you have an intervention manifest?")
+    for _ in range(2):
+        league.route_requests(7, cycle.jobs, states)
+    notes = list(cycle.base.glob("*/review-*.md"))
+    assert len(notes) == 1 and notes[0].parent.name == "build-practice"
+    assert "build-open" in notes[0].read_text() and not cycle.calls
+    assert len(lab.timeline()) == 1
