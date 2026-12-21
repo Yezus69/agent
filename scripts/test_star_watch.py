@@ -228,3 +228,15 @@ def test_completed_review_is_reused_after_interrupted_dispatch(board):
     watch.check()
     board.review.assert_not_called()
     assert board.starts == [(1, "field"), (2, "field")]
+
+
+def test_pending_role_waits_for_its_workspace_without_restarting_others(board):
+    lab.launch(1, "world", "Prior work")
+    watch.schedule(2, dict(decision="Continue", questions={"field": "Play", "world": "Use evidence"}))
+    watch.check()
+    assert board.starts == [(1, "world"), (2, "field")]
+    board.finish(1, "world")
+    watch.check()
+    watch.check()
+    assert board.starts == [(1, "world"), (2, "field"), (2, "world")]
+    board.review.assert_not_called()

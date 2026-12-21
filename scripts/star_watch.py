@@ -27,6 +27,12 @@ Check the strongest evidence and adversarial controls. Don't credit a transient 
 the camera moving or an agent producing a report. Prefer a new hypothesis that changes what the learner
 does over repeating an unsuccessful comparison. Require actually learned general mechanisms, unchanged
 if we replace the game, and transferable skills under partial observation, delayed effects and adversaries.
+Do not authorize controller tuning, vetoes, hazard metrics, menu improvements or action frequency sweeps.
+Keep the existing execution layer fixed. Require a learned, reusable closed-loop skill discovered in self-play,
+a separate invocation in pursuit of the actual manual objective, an observable effect and a later opportunity.
+No scripted goals or game solutions. Demand ablations with the skill withheld and a changed initial situation.
+If it fails, name the first unsupported link between the request, perception, chosen skill, observed effect
+and next opportunity. Carry forward the player's evidence and test a correction to that link before scaling.
 One field worker owns the shared player, code and game. It must integrate the best tested contribution, carry
 the neural lineage forward and run a decisive test. Give each other worker a separate critical path only
 if it would change a decision. Avoid committees, overlapping jobs and empty work. Available specialists
@@ -158,7 +164,7 @@ def dispatch_pending(r, plan):
     for role, question in plan["questions"].items():
         if lab.stopped():
             break
-        if lab.folder(r, role).exists():
+        if lab.folder(r, role).exists() or (r > 1 and lab.active(lab.unit(r - 1, role))):
             continue
         lab.launch(r, role, question)
         lab.record(f"Round {r} · {role}", question, "Assignment")

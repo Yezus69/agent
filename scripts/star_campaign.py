@@ -15,42 +15,35 @@ ROOT = cycle.ROOT
 BASE = ROOT / "runs/lab/stars/blank01"
 WORK = Path.home() / ".codex/worktrees"
 ROLES = {
-    "field": (
-        "One player · live SM64",
-        "Can the same blank-start learner earn and retain a new star using only its own play?",
-    ),
-    "motor": (
-        "Learn reusable actions",
-        "Can the learner produce a particular physical change on demand from unfamiliar views?",
-    ),
-    "world": (
-        "Choose what to try",
-        "Can it discover what is available, remember failed attempts and choose a better experiment?",
-    ),
-    "audit": ("Verify progress", "Did the outcome persist and did the player need the current screen to achieve it?"),
+    "field": ("Skill discovery in SM64", "Can the player discover a skill and independently reuse it to earn a star?"),
+    "motor": ("Skill acquisition", "Can one learned skill produce a verified effect from different starting views?"),
+    "world": ("Task and world memory", "Which observed change unlocks an unmet need of the original request?"),
+    "audit": ("Independent skill test", "Does removing the learned skill prevent the same later outcome?"),
 }
-PURPOSE = "Earn the first star from a blank save. Keep it, learn the next one faster and play through the ending."
+PURPOSE = "Discover and reuse a skill to earn the first star from a blank save, then retain it and learn the next one."
 INITIAL = {
-    "field": """Integrate and test the single player. Keep its trained 576 KB Observer and action-effect Binding
-in the actual decision path. Extend its action space, memory and ability to learn by experimenting.
-The player must select intermediate goals from its persistent manual request and current opportunities.
-A default of staying active is almost indifferent between actions. Test that the goal changes a useful choice.
-Build on the previous field checkpoint, not a fresh unrelated policy. Use the motor and world handoffs if their
-tests support integration. Start real practice early, inspect it, train and compare at equal budgets.
-Compare to sighted and memory-disabled controls, including adverse outcomes. Report the model and recipe
-you actually deployed. A negative result is useful when it changes the next decision.""",
-    "motor": """Learn reusable actions from the player's own interventions. Can the player predict,
-produce and correct a desired physical effect in an unfamiliar view? Test against an action-only model.
-Make compositional controls work with the existing effect memory. Deliver a tested callable component.""",
-    "world": """Build a trainable decision mechanism that preserves the request, discovers available options,
-values what can be learned and abandons a failed method. An opening fridge or moving camera can change the
-view without advancing the request. Test a different choice with intact versus withheld or exchanged evidence.
-Deliver a callable component to the field team and document where it fails.""",
-    "audit": """Independently audit the deployed code and real play. Inspect screen evidence of access,
-gain, persistence, loss and ordinary subsequent boot. Check for route replay, shortcuts, telemetry, batch
-position or time as input. Compare outcomes after a common mistake. Include a sight ablation and retention
-if evidence allows. Separate automated scores from visually verified outcomes. Keep evaluation-only tooling
-out of the player and publish a verdict even on failure.""",
+    "field": """You integrate and run the one player. The control-tuning line is CLOSED. Keep the audited
+Round 1 observer, action-effect memory and motor backbone fixed as the execution layer. Preserve the entire
+manual and exact request. Implement a higher-level learning loop that infers what is missing, identifies
+action-caused changes, learns reusable closed-loop options from its own attempts, and records what each
+enables. Initiate, verify, terminate or abandon chosen options from current evidence. Learn from failures.
+No handpicked goal sequence. Do not change controller gains, button logic, vetoes or action frequencies.
+Run real SM64 from blank saves. First milestone is reproducible access to a new part of the world,
+then the requested persistent award. Keep discovery and later use separate. Compare fresh attempts against
+the same player with the new skill withheld. Give a video and a record linking training event, skill model,
+later self-selected use, observed result and what it enabled. No credit for movement, active time or novelty.
+If access fails, localize the earliest unmet precondition and collect the needed evidence autonomously.""",
+    "motor": """Train a reusable goal-conditioned option policy above the fixed primitive interface. Learn
+preconditions, behavior and termination from the player's own attempts. Test whether invoking the same
+learned skill produces an intended effect across different observations, including failures. No changes to
+low-level control or gain sweeps. Give the field worker executable options, not sequence retrieval.""",
+    "world": """Learn a task-conditioned representation of available resources, preconditions and changes
+that survive viewpoint changes. Keep the request separate from observations. Test if a newly acquired
+capability unlocks a second opportunity from a previously unseen approach. No controller tuning.""",
+    "audit": """Independently verify discovery, voluntary reuse and what it enabled, with matched ablations,
+entire unseen approach groups and all-start denominators. Reject camera changes, resets, repeated control
+tapes and life losses as achievements. Check game outcomes on actual video, including access to a new area,
+a persistent distinct star and ordinary reboot. Do not repeat the Round 4 loss study.""",
 }
 COMMON = """Work on a single general embodied learner. In a new house the family request for French omelettes
 persists while the robot learns what is available, how each tool works and whether a different plan is needed.
