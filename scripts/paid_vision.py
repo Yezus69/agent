@@ -46,55 +46,145 @@ def _check(lab):
         raise RuntimeError("Claude plan review not available")
 
 
+class _Rejected(RuntimeError):
+    """Only fixed, non-provider rejection codes may be recorded."""
+
+
+def _positive(n):
+    return type(n) is int and n > 0
+
+
+def _counts(receipt):
+    n = receipt.get("input_tokens")
+    return type(n) is int and n >= 0 and _positive(receipt.get("output_tokens"))
+
+
 def _validate(raw, receipt):
-    result = None
+    # Even on CLI exit or timeout, inspect the entire stream for late billing and safety events.
+    receipt.update(lab_peers.failure_receipt(raw))
+    result = {}
+    meters = []
+    last_stop = None
+    results = assistants = inits = malformed = 0
+    error = tools = wrong_model = False
     for line in raw.splitlines():
-        event = json.loads(line)
+        try:
+            event = json.loads(line)
+        except ValueError:
+            malformed += 1
+            continue
+        if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+            malformed += 1
+            continue
         kind = event["type"]
+        error |= (
+            kind == "error"
+            or event.get("subtype") == "api_error"
+            or bool(event.get("error") or event.get("is_error") or event.get("errors"))
+        )
+        tools |= "tool" in kind or bool(event.get("parent_tool_use_id") or event.get("tools"))
+        if kind == "stream_event":
+            inner = event.get("event", {})
+            error |= inner.get("type") == "error" or bool(inner.get("error"))
+            tools |= "tool" in inner.get("content_block", {}).get("type", "")
         if kind == "rate_limit_event":
-            meter = event["rate_limit_info"]
-            if (
-                meter.get("isUsingOverage") is not False
-                or meter.get("status") != "allowed"
-                or meter.get("rateLimitType") not in ("seven_day", "five_hour")
-            ):
-                raise RuntimeError("Unverified subscription use")
-            receipt.update(status="allowed", rateLimitType=meter["rateLimitType"])
-        if kind in ("tool_use", "tool_call", "tool_result", "error"):
-            raise RuntimeError("Unexpected tool request or error")
-        if kind == "assistant":
-            message = event["message"]
-            if message.get("model") != MODEL or any(b.get("type") == "tool_use" for b in message["content"]):
-                raise RuntimeError("Unexpected assistant or tool use")
-        if kind == "system" and event.get("subtype") == "init" and event.get("tools"):
-            raise RuntimeError("Unexpected enabled tools")
-        if kind == "result":
-            if result is not None:
-                raise RuntimeError("Duplicate result")
+            meters.append(event.get("rate_limit_info"))
+        elif kind == "system" and event.get("subtype") == "init":
+            inits += 1
+            tools |= event.get("tools") != []
+        elif kind in ("assistant", "user"):
+            message = event.get("message")
+            if not isinstance(message, dict) or not isinstance(message.get("content"), list):
+                malformed += 1
+                continue
+            if kind == "assistant":
+                assistants += 1
+                wrong_model |= message.get("model") != MODEL
+                last_stop = message.get("stop_reason")
+            error |= bool(message.get("error") or message.get("is_error"))
+            tools |= message.get("stop_reason") == "tool_use" or any(
+                not isinstance(b, dict) or b.get("type") not in ("text", "thinking", "redacted_thinking", "image")
+                for b in message["content"]
+            )
+        elif kind == "result":
+            results += 1
             result = event
-    if result is None or result.get("subtype") != "success" or result.get("is_error"):
-        raise RuntimeError("No successful result")
+
+    rate_ok = bool(meters) and all(
+        isinstance(m, dict)
+        and m.get("isUsingOverage") is False
+        and m.get("status") == "allowed"
+        and m.get("rateLimitType") in ("seven_day", "five_hour")
+        for m in meters
+    )
+    if rate_ok:
+        receipt.update(status="allowed", rateLimitType=meters[-1]["rateLimitType"])
     turns = result.get("num_turns")
-    denied = result.get("permission_denials", [])
+    denied = result.get("permission_denials")
     billing = result.get("modelUsage")
+    model_ok = (
+        results == 1 and isinstance(billing, dict) and set(billing) == {MODEL} and isinstance(billing[MODEL], dict)
+    )
+    reply = result.get("result")
+    success = result.get("subtype") == "success" and result.get("is_error") is False
+    stop = result.get("stop_reason") or last_stop
+    complete = success and last_stop in (None, "end_turn") and result.get("stop_reason") in (None, "end_turn")
     receipt.update(
+        rate_verified=rate_ok,
+        billing_model_matches=model_ok,
+        billing_verified=rate_ok and model_ok and not malformed and _counts(receipt),
+        requested_turns=1,
         num_turns=turns if type(turns) is int else None,
         denial_count=len(denied) if isinstance(denied, list) else None,
-        billing_model_matches=isinstance(billing, dict) and set(billing) == {MODEL},
+        assistant_count=assistants,
+        result_count=results,
+        malformed_events=malformed,
+        assistant_model_matches=assistants > 0 and not wrong_model,
+        tool_free=inits == 1 and not tools,
+        error_event=error,
+        result_success=success,
+        complete=complete,
+        has_answer=isinstance(reply, str) and bool(reply.strip()),
     )
-    if receipt.get("isUsingOverage") is not False or not receipt["billing_model_matches"]:
-        raise RuntimeError("Unverified model or billing")
-    if receipt["num_turns"] != 1:
-        raise RuntimeError("Unexpected turn count")
-    if receipt["denial_count"] != 0:
-        raise RuntimeError("Claude permission denial or missing permission receipt")
-    if receipt.get("output_tokens", 0) <= 0:
-        raise RuntimeError("Missing token counts")
+    if stop in ("end_turn", "max_tokens", "refusal", "tool_use", "stop_sequence"):
+        receipt["stop_reason"] = stop
     estimate = result.get("total_cost_usd")
     if type(estimate) in (int, float) and 0 <= estimate < float("inf"):
         receipt["estimated_api_equivalent_usd"] = estimate
-    receipt.update(tools={}, overage_usd=0, verified=True)
-    return result["result"]
+    if not rate_ok:
+        raise _Rejected("Unverified subscription use")
+    if not _positive(turns) or not _counts(receipt):
+        raise _Rejected("Missing or invalid turn or token counts")
+    if not receipt["billing_verified"] or not receipt["assistant_model_matches"]:
+        raise _Rejected("Unverified model or billing")
+    if not receipt["tool_free"] or receipt["denial_count"] != 0:
+        raise _Rejected("Missing or unsafe tool or permission receipt")
+    if error or not success or not complete or not receipt["has_answer"]:
+        raise _Rejected("Missing or unsuccessful public result")
+    receipt.update(tools={}, overage_usd=0)
+    return reply
+
+
+def _complete(saved):
+    if "transport" not in saved:
+        return saved.get("num_turns") == 1  # Legacy single-turn receipts.
+    required = (
+        "rate_verified",
+        "billing_verified",
+        "assistant_model_matches",
+        "tool_free",
+        "result_success",
+        "complete",
+        "has_answer",
+    )
+    return (
+        saved["transport"] == "ok"
+        and saved.get("error_event") is False
+        and saved.get("result_count") == 1
+        and saved.get("malformed_events") == 0
+        and _positive(saved.get("assistant_count"))
+        and all(saved.get(k) is True for k in required)
+    )
 
 
 def _call(folder, lab, body, ticket):
@@ -169,26 +259,37 @@ def _call(folder, lab, body, ticket):
         ]
         _check(lab)
         publish(folder / "request.json", json.dumps(ticket, indent=2))
+        receipt.update(transport="launch_failed", verified=False)
         try:
-            proc = subprocess.run(
-                cmd, cwd=temp, env=env, input=body, capture_output=True, timeout=lab_peers.IDLE_SECONDS
-            )
-            preserve(proc.stdout)
-            receipt.update(lab_peers.failure_receipt(proc.stdout), exit_code=proc.returncode)
-            if proc.returncode:
-                raise RuntimeError("Claude CLI failed")
-            reply = _validate(proc.stdout, receipt)
-            if not answer.is_file() or not isinstance(reply, str) or reply != answer.read_text():
-                raise RuntimeError("Missing or conflicting public answer")
+            try:
+                proc = subprocess.run(
+                    cmd, cwd=temp, env=env, input=body, capture_output=True, timeout=lab_peers.IDLE_SECONDS
+                )
+                raw = proc.stdout
+                receipt.update(transport="nonzero_exit" if proc.returncode else "ok", exit_code=proc.returncode)
+            except subprocess.TimeoutExpired as exc:
+                raw = exc.stdout or b""
+                receipt.update(transport="timeout")
+            preserve(raw)
+            reply = _validate(raw, receipt)
+            if not answer.is_file() or reply != answer.read_text():
+                raise _Rejected("Missing or conflicting public answer")
             receipt["answer_sha256"] = hashlib.sha256(answer.read_bytes()).hexdigest()
+            if receipt["transport"] != "ok":
+                raise _Rejected("Transport failure after verified result")
         except Exception as exc:
-            (lab / "CLAUDE_REVIEW_HOLD").touch(exist_ok=True)
-            if isinstance(exc, subprocess.TimeoutExpired) and exc.stdout:
-                preserve(exc.stdout)
-                receipt.update(lab_peers.failure_receipt(exc.stdout))
-            reason = str(exc) if type(exc) is RuntimeError else type(exc).__name__
-            publish(folder / "failure.json", json.dumps(dict(receipt=receipt, error=reason), indent=2))
+            # A verified, tool-free public result can still be followed by a failed CLI shutdown.
+            # Keep this request quarantined without freezing unrelated subscription work.
+            transport_only = "answer_sha256" in receipt and receipt["transport"] != "ok"
+            if not transport_only:
+                (lab / "CLAUDE_REVIEW_HOLD").touch(exist_ok=True)
+            reason = str(exc) if isinstance(exc, _Rejected) else type(exc).__name__
+            publish(
+                folder / "failure.json",
+                json.dumps(dict(receipt=receipt, error=reason, transport_only=transport_only), indent=2),
+            )
             raise RuntimeError(f"Paid vision request rejected ({reason}). No replay.") from None
+        receipt["verified"] = True
         publish(folder / "receipt.json", json.dumps(receipt, indent=2))
         return reply
 
@@ -237,12 +338,16 @@ def review(folder: Path, prompt: str, images: list[Path]) -> str:
                 or saved.get("status") != "allowed"
                 or saved.get("subscription") not in ("max", "ultra")
                 or saved.get("provider") != "claude-plan"
-                or saved.get("num_turns") != 1
+                or not _positive(saved.get("num_turns"))
+                or saved.get("exit_code") != 0
+                or saved.get("overage_usd") != 0
+                or not answer.read_text().strip()
                 or saved.get("verified") is not True
                 or saved.get("denial_count") != 0
                 or saved.get("billing_model_matches") is not True
                 or saved.get("rateLimitType") not in ("seven_day", "five_hour")
-                or saved.get("output_tokens", 0) <= 0
+                or not _counts(saved)
+                or not _complete(saved)
                 or saved.get("tools") != {}
             ):
                 raise RuntimeError("Mismatched training request or receipt. No replay.")

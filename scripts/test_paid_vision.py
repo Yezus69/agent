@@ -30,6 +30,8 @@ def trial(tmp_path, monkeypatch):
     result = dict(
         type="result",
         subtype="success",
+        is_error=False,
+        permission_denials=[],
         result=" Public answer " + ("Z" * 3500),
         num_turns=1,
         modelUsage={teacher.MODEL: {}},
@@ -139,7 +141,7 @@ def test_quarantine_before_validation_no_repeat(trial, failure):
     if failure == "billing":
         trial.result.update(modelUsage={"other": {}})
     if failure == "turns":
-        trial.result.update(num_turns=2)
+        trial.result.update(num_turns=0)
     if failure == "denied":
         trial.result.update(permission_denials=["private"])
     if failure == "tools":
@@ -170,7 +172,14 @@ def test_quarantine_before_validation_no_repeat(trial, failure):
         trial.run()
     assert (trial.folder / "answer.txt").read_text() == trial.result["result"]
     assert not (trial.folder / "receipt.json").exists()
-    assert (trial.lab / "CLAUDE_REVIEW_HOLD").exists()
+    transport_only = failure in ("exit", "timeout")
+    assert (trial.lab / "CLAUDE_REVIEW_HOLD").exists() is not transport_only
+    record = json.loads((trial.folder / "failure.json").read_text())
+    assert record["transport_only"] is transport_only
+    assert record["receipt"]["verified"] is False
+    if transport_only:
+        assert record["receipt"]["billing_verified"] is True
+        assert record["receipt"]["transport"] == ("timeout" if failure == "timeout" else "nonzero_exit")
     assert all("private" not in p.read_text() for p in trial.folder.iterdir())
     with pytest.raises(RuntimeError, match="No replay"):
         trial.run()
@@ -240,3 +249,154 @@ def test_symlink_image_never_sent(trial):
     with pytest.raises(ValueError, match="Invalid training image"):
         trial.run()
     trial.calls.assert_not_called()
+
+
+def test_successful_tool_free_multi_turn_metadata(trial):
+    trial.events.insert(-1, trial.events[-2])
+    trial.result.update(num_turns=3)
+    assert trial.run() == trial.result["result"] == trial.run()
+    assert trial.calls.call_count == 2
+    receipt = json.loads((trial.folder / "receipt.json").read_text())
+    assert receipt["num_turns"] == 3 and receipt["tool_free"] and receipt["billing_verified"]
+    cmd = trial.calls.call_args.args[0]
+    assert cmd[cmd.index("--max-turns") + 1] == "1"
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("num_turns", None),
+        ("num_turns", True),
+        ("num_turns", -1),
+        ("num_turns", 1.5),
+        ("permission_denials", None),
+        ("permission_denials", False),
+        ("modelUsage", None),
+        ("is_error", None),
+        ("is_error", True),
+        ("result", " "),
+        ("result", None),
+        ("usage", {}),
+        ("errors", ["private"]),
+        ("error", "private"),
+    ],
+)
+def test_multiturn_requires_full_verification(trial, field, value):
+    trial.result.update(num_turns=3)
+    if value is None:
+        trial.result.pop(field)
+    else:
+        trial.result[field] = value
+    with pytest.raises(RuntimeError, match="No replay"):
+        trial.run()
+    assert (trial.lab / "CLAUDE_REVIEW_HOLD").exists()
+    assert not (trial.folder / "receipt.json").exists()
+    assert "private" not in (trial.folder / "failure.json").read_text()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "no_init",
+        "no_assistant",
+        "tool_result",
+        "server_tool",
+        "provider_error",
+        "late_overage",
+        "error_result",
+        "unknown_subtype",
+        "partial",
+    ],
+)
+def test_bad_stream_before_cli_exit_preserves_only_safe_fields(trial, failure):
+    trial.result.update(num_turns=2)
+    if failure == "no_init":
+        trial.events.pop(0)
+    elif failure == "no_assistant":
+        trial.events.pop(2)
+    elif failure == "tool_result":
+        trial.events.insert(-1, dict(type="user", message={"content": [{"type": "tool_result", "content": "private"}]}))
+    elif failure == "server_tool":
+        trial.msg["content"].append(dict(type="server_tool_use", name="private"))
+    elif failure == "provider_error":
+        trial.events.insert(-1, dict(type="error", error="private"))
+    elif failure == "late_overage":
+        trial.events.append(dict(type="rate_limit_event", rate_limit_info=trial.meter | {"isUsingOverage": True}))
+    elif failure == "error_result":
+        trial.result.update(is_error=True, result="private", subtype="error_max_turns", errors=["private"])
+    elif failure == "unknown_subtype":
+        trial.result.update(subtype="private", result="private")
+    elif failure == "partial":
+        trial.events.pop()
+    call = trial.calls.side_effect
+
+    def exit_error(cmd, **kwargs):
+        proc = call(cmd, **kwargs)
+        if "--print" in cmd:
+            proc.returncode = 1
+        return proc
+
+    trial.calls.side_effect = exit_error
+    with pytest.raises(RuntimeError, match="No replay"):
+        trial.run()
+    record = json.loads((trial.folder / "failure.json").read_text())
+    assert not record["transport_only"] and (trial.lab / "CLAUDE_REVIEW_HOLD").exists()
+    assert all("private" not in p.read_text() for p in trial.folder.iterdir())
+    receipt = record["receipt"]
+    assert receipt["exit_code"] == 1 and not receipt["verified"]
+    assert receipt["billing_verified"] is (failure not in ("late_overage", "partial"))
+    if failure == "error_result":
+        assert receipt["subtype"] == "error_max_turns" and receipt["num_turns"] == 2
+        assert receipt["error_event"] and not receipt["result_success"]
+    if failure == "partial":
+        assert receipt["rate_verified"] and not receipt["result_count"]
+    if failure == "late_overage":
+        assert receipt["isUsingOverage"] and not receipt["rate_verified"]
+    if failure in ("no_init", "tool_result", "server_tool"):
+        assert not receipt["tool_free"]
+
+
+@pytest.mark.parametrize(
+    "field,value", [("num_turns", True), ("num_turns", 0), ("num_turns", None), ("exit_code", 1), ("overage_usd", 1)]
+)
+def test_corrupted_receipt_cannot_replay(trial, field, value):
+    trial.run()
+    receipt = trial.folder / "receipt.json"
+    receipt.write_text(json.dumps(json.loads(receipt.read_text()) | {field: value}))
+    with pytest.raises(RuntimeError, match="No replay"):
+        trial.run()
+    assert trial.calls.call_count == 2
+
+
+@pytest.mark.parametrize("part", ["payload", "last", "hidden", "cost", "usage", "no_input", "partial_timeout"])
+def test_ambiguous_turn_requires_hold(trial, part):
+    trial.result["num_turns"] = 2
+    if part == "payload":
+        trial.result["stop_reason"] = "max_tokens"
+    elif part == "last":
+        trial.msg["stop_reason"] = "refusal"
+    elif part == "hidden":
+        trial.events.insert(
+            -1, dict(type="stream_event", event={"content_block": {"type": "tool_use", "input": "private"}})
+        )
+    elif part == "cost":
+        trial.result["modelUsage"] = {teacher.MODEL: None}
+    elif part == "usage":
+        trial.result["usage"]["input_tokens"] = False
+    elif part == "no_input":
+        trial.result["usage"].pop("input_tokens")
+    elif part == "partial_timeout":
+        original = trial.calls.side_effect
+
+        def timeout(cmd, **kw):
+            proc = original(cmd, **kw)
+            if "--print" in cmd:
+                raise subprocess.TimeoutExpired(cmd, 10, output=proc.stdout[:-10], stderr=b"private")
+            return proc
+
+        trial.calls.side_effect = timeout
+    with pytest.raises(RuntimeError, match="No replay"):
+        trial.run()
+    assert not (trial.folder / "receipt.json").is_file()
+    assert (trial.lab / "CLAUDE_REVIEW_HOLD").exists()
+    assert all("private" not in p.read_text() for p in trial.folder.iterdir())
