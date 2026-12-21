@@ -42,6 +42,7 @@ modal.addEventListener('click',e=>{if(e.target===modal)close()});
 modal.onclose=()=>{if(!modal.open)$('content').replaceChildren()};
 function popup(title,wide=false){
   delete modal.dataset.role;
+  delete modal.dataset.job;
   modal.classList.toggle('wide',wide);
   text('subject',title);
   $('content').replaceChildren();
@@ -292,26 +293,52 @@ function comparisonInfo(c){
   ].filter(Boolean).join('\n\n'));
 }
 const campaignLabel={
-  running:'Running',finished:'Finished',paused:'Paused',waiting:'Waiting','check needed':'Check needed'
+  running:'Running',finished:'Finished',paused:'Paused',waiting:'Waiting','check needed':'Check needed',
+  queued:'Queued',retrying:'Retrying',blocked:'Blocked',skipped:'Skipped'
 };
+const jobLabels={proposal:'Proposal',challenge:'Cross-examination',build:'Build & test',
+  selection:'Selection',integrate:'Integration',audit:'Independent audit',synthesis:'Lead decision'};
+const programSteps=['proposal','challenge','build'];
 function campaignTag(value){
-  const style={running:'running',finished:'completed','check needed':'failed'}[value]||'';
+  const style={running:'running',finished:'completed','check needed':'failed',retrying:'failed',blocked:'failed'}[value]||'';
   return el('span','tag '+style,campaignLabel[value]||value||'Unknown');
 }
+function jobTitle(t){
+  return t.track&&programSteps.includes(t.kind)?t.track+' · '+jobLabels[t.kind]:t.title||jobLabels[t.kind];
+}
+const jobKey=t=>t.round+'/'+t.name;
+function jobInputs(t){
+  const jobs=state.research.campaign.teams;
+  if(!Array.isArray(t.dependsOn))return [];
+  return t.dependsOn.map(id=>jobs.find(j=>j.name===id&&j.round===t.round)).filter(Boolean);
+}
+function jobTiming(t){
+  if(t.retryAt&&t.status==='retrying')return 'Retry · '+date(t.retryAt,true);
+  return [t.attempt>1&&'Attempt '+t.attempt, t.last&&since(t.last)].filter(Boolean).join(' · ');
+}
 function campaignInfo(t){
-  const root=popup(t.title);
-  root.append(el('p','muted',[t.model,'Round '+t.round,campaignLabel[t.status],t.last&&date(t.last,true)].filter(Boolean).join(' · ')),
-    el('p','small',t.commands+' commands completed · '+t.images+' image checks'));
-  for(const [title,body] of [['Question',t.question],['Latest update',t.update],['Findings',t.finding],['Request to the team',t.request]]){
+  const root=popup(jobTitle(t));
+  modal.dataset.job=jobKey(t);
+  root.append(el('p','muted',[t.model,'Round '+t.round,campaignLabel[t.status],t.attempt>1&&'Attempt '+t.attempt,t.last&&date(t.last,true)].filter(Boolean).join(' · ')));
+  if(t.issue)root.append(el('p','warn',plain(t.issue)));
+  if(t.status==='retrying'&&t.retryAt)root.append(el('p','warn','Next retry · '+date(t.retryAt,true)));
+  const inputs=jobInputs(t);
+  if(inputs.length){
+    root.append(el('h3','','Related work'));
+    for(const other of inputs)root.append(campaignMember(other,true));
+  }
+  const update=t.update!==t.issue&&!t.finding?.startsWith(t.update)&&t.update;
+  for(const [title,body] of [['Question',t.question],['Latest update',update],['Findings',t.finding],['Request to the team',t.request]]){
     if(!body)continue;
     root.append(el('h3','',title));
     paragraph(root,body);
   }
+  if(t.commands||t.images)root.append(el('p','small',(t.commands||0)+' commands completed · '+(t.images||0)+' image checks'));
 }
 function campaignMember(t,compact=false){
   const row=btn(compact?'doc teamEntry':'panel campaignMember','',()=>campaignInfo(t));
   const stamp=[t.model,'Round '+t.round,t.last&&since(t.last)].filter(Boolean).join(' · ');
-  const title=el('strong','',t.title);
+  const title=el('strong','',jobTitle(t));
   if(compact){
     const name=el('div');
     name.append(title,el('span','by',stamp));
@@ -329,6 +356,47 @@ function campaignMember(t,compact=false){
   row.append(foot);
   return row;
 }
+function jobButton(t){
+  const row=btn('job','',()=>campaignInfo(t));
+  row.dataset.job=jobKey(t);
+  const head=el('span','identity'),timing=jobTiming(t);
+  head.append(el('strong','',t.model),campaignTag(t.status));
+  row.append(el('span','eyebrow',jobLabels[t.kind]),head);
+  const issue=['retrying','blocked','check needed'].includes(t.status)&&t.issue;
+  const pending=t.kind==='challenge'&&t.rival?'Perspective · '+t.rival:
+    t.kind==='build'&&t.status==='queued'?null:t.question;
+  const msg=issue||(t.status==='finished'&&t.finding)||t.update||pending;
+  if(msg)row.append(el('span','jobNote'+(issue?' warn':''),excerpt(msg,155)));
+  const inputs=t.status==='queued'?jobInputs(t):[];
+  if(inputs.length)row.append(label(inputs.filter(x=>x.status==='finished').length+' of '+inputs.length+' prior task'+(inputs.length===1?'':'s')+' finished'));
+  else if(timing)row.append(label(timing));
+  row.setAttribute('aria-label',[jobTitle(t),t.model,campaignLabel[t.status],timing].filter(Boolean).join(' · '));
+  return row;
+}
+function competition(current,round){
+  const board=el('div','competition panel'),tracks=new Map(),shared=[];
+  for(const t of current){
+    if(t.round!==round||!t.track||!programSteps.includes(t.kind)){shared.push(t);continue}
+    if(!tracks.has(t.track))tracks.set(t.track,new Map());
+    tracks.get(t.track).set(t.kind,t);
+  }
+  const headings=el('div','programRow programLabels eyebrow');
+  for(const name of ['Program',...programSteps.map(k=>jobLabels[k])])headings.append(el('span','',name));
+  board.append(headings);
+  for(const [name,jobs] of tracks){
+    const row=el('section','programRow');
+    row.append(el('h3','',name));
+    for(const key of programSteps)row.append(jobs.has(key)?jobButton(jobs.get(key)):el('span','unassigned','Unassigned'));
+    board.append(row);
+  }
+  const nodes=tracks.size?[board]:[];
+  if(shared.length){
+    const row=el('div','jointJobs');
+    for(const t of shared)row.append(t.round===round&&jobLabels[t.kind]?jobButton(t):campaignMember(t,true));
+    nodes.push(row);
+  }
+  return nodes;
+}
 function campaignClips(names){
   const files=state.briefing;
   const clips=names.map(name=>files.find(m=>m.name===name)||files.find(m=>m.name.endsWith('/'+name))).filter(Boolean);
@@ -337,12 +405,14 @@ function campaignClips(names){
     $('campaignMedia').replaceChildren(label(names.length?'Waiting for the recording to publish.':'No campaign footage published yet.'));
     return;
   }
-  const play=btn('link',featured.video?'▶ Watch gameplay':'View gameplay ↗',()=>{
+  const name=featured.name.replace(/\.[^.]+$/,'').replace(/^Star campaign - /,'');
+  const round=name.match(/^round (\d+)$/i);
+  const play=btn('link',featured.video?(round?'▶ Watch round '+Number(round[1]):'▶ Watch gameplay'):'View gameplay ↗',()=>{
     const i=state.briefing.findIndex(m=>m.id===featured.id);
     if(i>=0)openBriefing(i);
   });
   const more=btn('link','All footage ↗',()=>{changeTab('evidence');$('studyMedia').scrollIntoView({block:'center'})});
-  $('campaignMedia').replaceChildren(play,label(featured.name.replace(/\.[^.]+$/,'')),more);
+  $('campaignMedia').replaceChildren(play,label(round?date(featured.time,true):name),more);
 }
 function campaign(c){
   const past=$('pastResearch'),summary=past.querySelector('summary');
@@ -353,6 +423,7 @@ function campaign(c){
   }
   $('campaignRecords').replaceChildren();
   if(!c)return;
+  const parallel=c.topology==='competition';
   text('campaignRound','Round '+c.round);
   text('campaignTitle',c.name);
   text('campaignPurpose',c.purpose);
@@ -365,10 +436,10 @@ function campaign(c){
     item.append(el('dt','',title),el('dd',value==='Pending'?'pending':'',value));
     return item;
   }));
-  text('starNote',(c.verifiedStars==null?'Save review pending.':'Saved stars count reviewed outcomes.')+' Candidates are provisional.');
+  text('starNote','Across all rounds. '+(c.verifiedStars==null?'Save review pending.':'Saved stars count reviewed outcomes.')+' Candidates are provisional.');
   const decision=$('campaignDecision');
   const top=el('div','identity');
-  top.append(el('span','eyebrow','Shared decision'),label(c.updated?'Updated '+since(c.updated):'Awaiting an update'));
+  top.append(el('span','eyebrow',parallel?'Research lead':'Shared decision'),label(c.updated?'Updated '+since(c.updated):'Awaiting an update'));
   decision.replaceChildren(top,el('p','',excerpt(c.decision||'No decision recorded yet.',290)),el('span','link','Read the plan ↗'));
   decision.onclick=()=>article(c.name,[c.purpose,c.decision,'### Practice recorded',
     c.starts.toLocaleString()+' starts · '+c.ticks.toLocaleString()+' controller ticks · '+c.hours.toFixed(2)+' hours',
@@ -377,17 +448,26 @@ function campaign(c){
   const teams=[...c.teams].sort((a,b)=>b.round-a.round);
   const active=teams.filter(t=>t.status==='running');
   const current=teams.filter(t=>t.round===c.round||t.status==='running');
-  text('teamCount',active.length+' running');
-  $('campaignTeams').replaceChildren(...current.map(t=>campaignMember(t)));
-  if(!current.length)$('campaignTeams').append(el('div','panel quiet','No assignments recorded in this round.'));
+  const countsByStatus=[active.length+' running'];
+  if(parallel)for(const s of ['queued','retrying','blocked','check needed']){
+    const n=current.filter(t=>t.status===s).length;
+    if(n)countsByStatus.push(n+' '+s);
+  }
+  text('teamHeading',parallel?'Research programs':'Research team');
+  text('teamCount',countsByStatus.join(' · '));
+  const board=$('campaignTeams'),focus=document.activeElement?.dataset.job;
+  board.classList.toggle('parallel',parallel);
+  board.replaceChildren(...(parallel?competition(current,c.round):current.map(t=>campaignMember(t))));
+  if(focus)Array.from(board.querySelectorAll('[data-job]')).find(b=>b.dataset.job===focus)?.focus({preventScroll:true});
+  if(!current.length)board.append(el('div','panel quiet','No assignments recorded in this round.'));
   const records=$('campaignRecords');
   for(const t of teams)records.append(campaignMember(t,true));
   records.append(el('div','eyebrow','Earlier investigations'));
-  text('campaignNext',c.next?'Next review · '+date(c.next,true):'No review scheduled');
+  text('campaignNext',c.next?'Next supervisor check · '+date(c.next,true):'No check scheduled');
   const log=[...c.reviews].map(r=>({title:r.title,model:r.model,time:r.time,body:r.body,
     open:()=>article([r.title,r.model,r.time&&date(r.time,true)].filter(Boolean).join(' · '),r.body)}));
   for(const t of current){
-    if(t.request)log.push({title:'Request · '+t.title,model:t.model,time:t.last,body:t.request,open:()=>campaignInfo(t)});
+    if(t.request)log.push({title:'Request · '+jobTitle(t),model:t.model,time:t.last,body:t.request,open:()=>campaignInfo(t)});
   }
   $('campaignLog').replaceChildren(...log.sort((a,b)=>b.time-a.time).map(item=>{
     const row=btn('campaignEntry','',item.open);
@@ -688,6 +768,14 @@ async function load(){
     if(modal.open&&role&&next.roles?.[role]&&JSON.stringify(state.roles[role])!==JSON.stringify(next.roles[role])){
       const offset=modal.scrollTop;
       state=next;roleInfo(role);modal.scrollTop=offset;
+    }
+    if(modal.open&&modal.dataset.job){
+      const currentJob=s=>s?.research?.campaign?.teams.find(t=>jobKey(t)===modal.dataset.job);
+      const job=currentJob(next);
+      if(job&&JSON.stringify(currentJob(state))!==JSON.stringify(job)){
+        const offset=modal.scrollTop;
+        state=next;campaignInfo(job);modal.scrollTop=offset;
+      }
     }
     state=next;render();
     $('offline').hidden=true;
