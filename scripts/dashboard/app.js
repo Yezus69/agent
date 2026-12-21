@@ -206,6 +206,8 @@ function summary(){
     checks.splice(1,0,judge);
   }
   $('checks').replaceChildren(...checks);
+}
+function machine(){
   text('disk',state.free.toLocaleString()+' GB free');
   const gpus=state.gpus.map(g=>{
     const box=el('div','gpu'), title=el('div');
@@ -234,36 +236,177 @@ function openBriefing(index){
   mediaItems=state.briefing.map(m=>({...m,link:'/briefing/'+m.id}));
   openMedia(index,true);
 }
-function research(){
-  const r=state.research;
-  $('research').hidden=!r;
-  if(!r)return;
-  text('researchTime',r.next?'Next lead check · '+date(r.next,true):'No further checks scheduled');
-  $('researchTeams').replaceChildren(...r.teams.map(t=>{
-    const partner=t.consultation;
-    const title=t.title+' · '+t.name+' · Neon'+(partner?' + '+partner.model:'');
-    const detail=[t.play,t.finding||t.update,t.request&&'### Open question\n\n'+t.request,
-      t.prediction&&'### Neon prediction',t.prediction,
-      partner&&'### '+partner.model+' · '+partner.status,partner?.body].filter(Boolean).join('\n\n');
-    const review=btn('workgroup','',()=>article(title,detail));
-    const top=el('div','identity');
-    top.append(el('strong','',t.title),el('span','tag '+(t.status==='running'?'running':t.status==='finished'?'completed':'failed'),t.status));
-    review.append(top,label('Neon · '+t.name+' · '+t.commands+' commands · '+t.images+' image checks'));
-    if(t.play)review.append(el('div','small',t.play));
-    if(partner)review.append(el('div','small',partner.model+' · '+partner.status));
-    review.append(el('p','',plain(t.finding||t.update||'Opening the experiment.')));
-    return review;
-  }));
-  $('researchReviews').replaceChildren(...r.reviews.slice().reverse().map(t=>{
-    const title=(t.number?'Check '+t.number+' of 6':'Kickoff')+' · '+(t.model||'Lead')+' · '+date(t.time,true);
-    return btn('link',title+' ↗',()=>article(title,t.body));
-  }));
+const tracks=[
+  {review:'peer4',topic:'Discovering new skills',tests:[
+    'peer4',
+    'effect4'
+  ],next:'peer5',question:'Does the next action change when the player sees the real result, no result or another attempt’s result?'},
+  {review:'study4',topic:'Transferring experience',tests:[
+    'study4'
+  ],next:'study5',question:'Does the signal hold up on different attempts after accounting for the player’s earlier actions?'},
+  {review:'rival4',topic:'Crediting recovery',tests:[
+    'rival4',
+    'rival5'
+  ],next:'effect5',question:'When both players face the same difficulty, does a gain survive the next stretch of play?'}
+];
+const checkName=t=>t.number?'Review '+t.number+' of '+state.research.total:'Kickoff';
+const reviewer=s=>s?.includes('astra')?'Astra 6.3':s?.includes('neon')?'Neon 4':s||'Research lead';
+function status(t){
+  const cls=t.status==='running'?'running':t.status==='finished'?'completed':'failed';
+  return el('span','tag '+cls,t.status==='running'?'Running':t.status==='finished'?'Finished':t.status);
 }
+function teamInfo(id){
+  const t=state.research.teams.find(x=>x.name===id);
+  const root=popup(t.title);
+  root.append(el('p','muted','Neon 4 · '+id+' · '+t.status+' · '+date(t.last,true)));
+  root.append(el('p','small',t.commands+' commands completed · '+t.images+' image checks'));
+  const track=tracks.find(row=>row.next===id);
+  const sections=[
+    ['Latest', [t.play,track?.question,t.update].filter(Boolean).join('\n\n')],
+    ['Findings', t.finding],['Prediction',t.prediction],
+    [t.consultation?.model,t.consultation?.body],['Next test',t.request]
+  ].filter(([,body])=>body);
+  if(!sections.length){root.append(el('p','muted','No report yet.'));return}
+  const nav=el('div','docTabs'),body=el('div');
+  function show(index){
+    for(const [n,b] of [...nav.children].entries())b.setAttribute('aria-pressed',n===index);
+    body.replaceChildren();paragraph(body,sections[index][1]);modal.scrollTop=0;
+  }
+  sections.forEach(([name],i)=>nav.append(btn('',name,()=>show(i))));
+  root.append(nav,body);
+  show(t.finding&&t.status!=='running'?sections.findIndex(([name])=>name==='Findings'):0);
+}
+function reviewInfo(r){article(checkName(r)+' · '+reviewer(r.model),r.body)}
+function comparisonInfo(c){
+  const rows=c.rows.map(r=>['| '+r.seconds+' s',r.arm==='strong_single'?'Control':'Recovery',r.gains+' / '+c.paired,r.retained+' / '+c.paired+' |'].join(' | '));
+  const check=state.briefing.some(m=>m.name==='Study 3B - the missed three coins.mp4');
+  article('Study 3A · Paired practice',[
+    'We checked the first time the recovery system intervened. In '+c.paired+' of '+c.assigned+' pairs it triggered. All earlier controls and all pictures through the trigger matched. The comparison includes triggers that produced no change in the controls.',
+    ['| Window | Player | Gained coins | Gained coins without a life lost |','| --- | --- | --- | --- |',...rows].join('\n'),
+    'Each window starts after the trigger. A gain counts once per attempt. The right column also requires no life lost in that window.',
+    'These are exploratory results from '+c.seeds+' repeated practice seeds. Screen readings can be wrong. The trigger itself may have fired during a menu or normal play. The footage shows selected moments later in the same attempts.',
+    '[Play the paired footage](briefing/Study 3A - recovery vs control.mp4)',
+    check&&'### Separate scoring check · Study 3B',
+    check&&'The automatic score was zero coins in round 4, start 9. The screen showed three coins for the final 24 frames. The original score is preserved. This later attempt is outside the comparison above.',
+    check&&'[See the final 30 readings](briefing/Study 3B - last 30 coin and star readings.png) · [Watch the attempt at 2×](briefing/Study 3B - the missed three coins.mp4)'
+  ].filter(Boolean).join('\n\n'));
+}
+function research(){
+  const r=state.research,teams=new Map(r.teams.map(t=>[t.name,t]));
+  const field=teams.get('joint4'), data=field?.ledger;
+  const active=r.teams.filter(t=>t.status==='running');
+  const last=r.reviews.at(-1);
+  const next=r.checking?'Review in progress':r.next?'Next review · '+date(r.next):'No further reviews scheduled';
+  text('researchTime',next);
+  text('runningCount',active.length?active.length+' running':'No workers running');
+
+  const stats=[['Practice starts',data?.starts?.toLocaleString()],['Hours of play',data?.hours.toFixed(1)],['Sixth-star candidates',data?.candidates]];
+  $('studyStats').replaceChildren(...stats.map(([key,value])=>{
+    const item=el('div');item.append(el('strong','',value??'—'),el('span','',key));return item;
+  }));
+  text('studyNote',data?'Training only · '+data.batches+' batches · Last recorded '+date(data.time):'Waiting for the field report');
+  const c=r.comparison;
+  $('comparison').hidden=!c;
+  if(c){
+    const [base,learning]=c.rows.slice(-2);
+    text('compareScore','Control '+base.retained+'/'+c.paired+'   ·   Recovery '+learning.retained+'/'+c.paired);
+    $('comparison').onclick=()=>comparisonInfo(c);
+  }
+  const video=state.briefing.find(x=>x.name==='Study 3A - recovery vs control.mp4');
+  const poster=state.briefing.find(x=>x.name==='Study 3A - paired footage.jpg');
+  if(!video||!poster){$('spotlight').replaceChildren();delete $('spotlight').dataset.media}
+  else if($('spotlight').dataset.media!==video.id){
+    const b=btn('screen','',()=>openBriefing(state.briefing.findIndex(x=>x.id===video.id)));
+    const img=el('img');img.src='/briefing/'+poster.id;img.alt='Control and recovery players in recorded SM64 practice';
+    const title=el('div','caption');title.append(el('span','playIcon','▶'),el('strong','','Watch paired gameplay'),label('0:43  ·  3×'));
+    b.append(img,title);$('spotlight').replaceChildren(b);$('spotlight').dataset.media=video.id;
+  }
+  const cards=[];
+  if(last){
+    const b=btn('leader','',()=>reviewInfo(last));
+    const copy=el('div');
+    copy.append(el('div','eyebrow',reviewer(last.model)+' · '+checkName(last)+' · '+date(last.time)),el('strong','',r.checking?'Lead review in progress':'Lead decision'),el('p','',last.summary||excerpt(last.body.split('\n\n')[0],185)));
+    b.append(avatar('director'),copy,el('span','open','↗'));
+    cards.push(b);
+  }
+  if(field){
+    const b=btn('leader','',()=>teamInfo(field.name)),copy=el('div'),line=el('div','identity');
+    line.append(el('strong','','SM64 field experiment'),status(field));
+    copy.append(el('div','eyebrow','Neon 4 · '+field.name+' · '+since(field.last)),line,
+      el('p','',field.finding?excerpt(field.finding,150):'Compare learned recovery with a simpler player under the same conditions. Count every start and life lost.'));
+    b.append(avatar('experiment'),copy,el('span','open','↗'));
+    cards.push(b);
+  }
+  $('leaders').replaceChildren(...cards);
+  const shown=new Set(['joint4']),rows=[];
+  for(const row of tracks){
+    const expert=teams.get(row.review)?.consultation,follow=teams.get(row.next);
+    const tests=row.tests.filter(id=>teams.has(id));
+    if(!expert&&!tests.length&&!follow)continue;
+    const lane=el('div','lane');
+    if(expert){
+      const b=btn('adviser','',()=>article(expert.model+' · '+row.topic,expert.body));
+      b.disabled=!expert.body;
+      const copy=el('div');
+      copy.append(el('strong','',row.topic),el('span','by',expert.model+' · '+(expert.body?'Read review ↗':expert.status)));
+      b.append(avatar('claude'),copy);lane.append(b);
+    }else lane.append(el('div','quiet','No assigned reviewer'));
+    const middle=el('div','findings');
+    for(const id of tests){
+      shown.add(id);
+      const t=teams.get(id),b=btn('resultNote','',()=>teamInfo(id));
+      b.append(el('span','ref',id),el('span','',t.summary||excerpt(t.finding||t.update||t.status,120)));
+      middle.append(b);
+    }
+    lane.append(middle);
+    if(follow){
+      shown.add(follow.name);
+      const b=btn('follow','',()=>teamInfo(follow.name));
+      const top=el('div','identity');top.append(el('strong','',follow.title),status(follow));
+      b.append(top,el('p','',row.question),el('span','by','Offline · Neon 4 · '+follow.name+' · '+since(follow.last)));
+      lane.append(b);
+    }else lane.append(el('div','quiet','No follow-up assigned'));
+    rows.push(lane);
+  }
+  $('teamMap').replaceChildren(...rows);
+  $('teamMap').parentElement.hidden=!rows.length;
+  $('remaining').replaceChildren(...r.teams.filter(t=>!shown.has(t.name)&&['running','check needed'].includes(t.status)).map(teamRow));
+  text('leadCount',r.reviews.filter(t=>t.number).length+' / '+r.total);
+  $('researchReviews').replaceChildren(...[...r.reviews].reverse().map(t=>{
+    const b=btn('doc','',()=>reviewInfo(t));
+    b.append(el('strong','',checkName(t)),el('span','muted',reviewer(t.model)),label(date(t.time)+' ↗'));return b;
+  }));
+  text('studyCount',r.teams.length+' total');
+  $('researchTeams').replaceChildren(...r.teams.map(teamRow));
+  $('program').hidden=!state.program;
+  $('program').onclick=()=>article('Earlier field notes · '+date(state.program_time,true),state.program);
+  practice();studyMedia();machine();
+}
+function teamRow(t){
+  const b=btn('doc teamEntry','',()=>teamInfo(t.name)),left=el('div');
+  left.append(el('strong','',t.title),el('div','by','Neon 4 · '+t.name+' · '+since(t.last)));
+  b.append(left,status(t));return b;
+}
+function studyMedia(){
+  if(!state?.research||tab!=='evidence')return;
+  const list=$('studyMedia'),key=$('moviesOnly').checked+state.briefing.map(x=>x.id).join();
+  if(key===list.dataset.key)return;
+  list.dataset.key=key;
+  const files=state.briefing.flatMap((m,i)=>{
+    if(!m.video&&$('moviesOnly').checked)return [];
+    const row=btn('doc','',()=>openBriefing(i));
+    row.append(el('span',m.video?'videoSymbol':'imageSymbol',m.video?'▶':'▧'),
+      el('span','fileTitle',m.name.replace(/\.[^.]+$/,'')),label((m.size/1048576).toFixed(1)+' MB ↗'));
+    return [row];
+  });
+  list.replaceChildren(...(files.length?files:[el('div','quiet','No recordings for this filter.')]));
+}
+$('moviesOnly').onchange=studyMedia;
+$('roster').onclick=()=>{changeTab('evidence');window.scrollTo(0,0)};
 function practice(){
   const p=state.practice;
   $('practice').hidden=!p;
   if(!p)return;
-  $('practice').querySelector('h2').textContent=p.status==='Run ended'?'Earlier SM64 practice':'Autonomous practice · SM64';
   text('practiceStatus',p.status);
   $('practiceStatus').className='tag '+(p.status==='Stopped'?'failed':p.status==='Run ended'?'completed':'running');
   const counts=[['Recorded starts',p.starts],['Verified starts',p.verified],['Body-hours',(p.ticks/36000).toFixed(2)],
@@ -272,19 +415,7 @@ function practice(){
     const pair=el('div');
     pair.append(label(name),el('strong','',value));return pair;
   }));
-  text('practiceNote','Last record '+date(p.last,true)+' · This training run is separate from the supervised cycle below. Possible gains require verification in frozen play.');
-}
-function highlights(){
-  const list=$('highlightsList'), items=state.briefing||[], key=items.map(m=>m.id).join();
-  $('highlights').hidden=!items.length;
-  if(list.dataset.key===key)return;
-  list.dataset.key=key;
-  text('highlightsLabel','Selected gameplay across studies · '+items.length+' files');
-  list.replaceChildren(...items.map((m,i)=>{
-    const row=btn('doc',m.name.replace(/\.[^.]+$/,''),()=>openBriefing(i));
-    row.append(label((m.video?'Play':'View')+' · '+(m.size/1048576).toFixed(1)+' MB'));
-    return row;
-  }));
+  text('practiceNote','Last record '+date(p.last,true)+' · Earlier training run. Possible gains require verification in frozen play.');
 }
 function openMedia(i,keep=false){
   if(!keep)mediaItems=state.media.map(m=>({...m,link:url(m)}));
@@ -336,7 +467,7 @@ function records(){
 
 }
 function gallery(){
-  if(tab!=='evidence'||!state?.id){$('gallery').replaceChildren();return}
+  if(tab!=='evidence'||!state?.id||state.research){$('gallery').replaceChildren();return}
   $('gallery').replaceChildren(...state.media.flatMap((m,i)=>m.video||!$('films').checked?[file(m,i)]:[]));
   if(!$('gallery').childElementCount)$('gallery').append(el('div','quiet','No matching evidence yet.'));
 }
@@ -356,7 +487,7 @@ function history(){
 }
 function clock(){
   text('clock',date(now()));
-  if(!state?.id||!$('offline').hidden)return;
+  if(!state?.id||state.research||!$('offline').hidden)return;
   const end=state.stage==='hold'?Math.max(state.updated,state.last):state.updated;
   text('elapsed',duration(Math.max(0,Math.floor((state.active?now():end)-state.start))));
   text('freshness',since(state.last));
@@ -365,10 +496,18 @@ function render(){
   $('empty').hidden=!!state.id;
   $('main').hidden=!state.id;
   if(!state.id){text('empty','No research cycles on record.');return}
+  const onBoard=!!state.research;
+  const holder=onBoard?$('machine'):document.querySelector('#activity .stack');
+  if($('workstation').parentElement!==holder)holder.append($('workstation'));
+  text('homeTab',onBoard?'Overview':'Activity');
+  changeTab(tab);
+  history();
+  if(onBoard){research();clock();return}
   const running=state.active;
   text('cycle','Cycle '+pad(state.history.length-state.history.findIndex(c=>c.id===state.id)));
   text('decision',state.decision||'Research');
-  $('back').hidden=!selected;
+  $('archiveBar').hidden=!selected;
+  text('archiveContext','Archive · '+(state.decision||state.id)+' · '+date(state.start,true));
   const question=plain(state.brief).split('\n')[0];
   text('title',question.includes('?')?question.slice(0,question.indexOf('?')+1):question.slice(0,205));
   text('elapsedText',running?'Elapsed':'Cycle time');
@@ -381,16 +520,6 @@ function render(){
   }));
   const flags=[...state.alerts];
   if(state.current&&state.service.reason)flags.push(state.service.reason);
-  const program=$('program');
-  research();
-  practice();
-  highlights();
-  program.hidden=!state.program;
-  if(state.program){
-    const title=state.program.split('\n')[0].replace(/^#+ /,'');
-    program.replaceChildren(el('strong','',title),label('Research lead · '+date(state.program_time,true)+' ↗'));
-    program.onclick=()=>article('Research program',state.program);
-  }
   const banner=$('outcome');
   banner.hidden=true;
   const latest=state.finding?.summary||state.roles.audit?.output||state.roles.experiment?.output;
@@ -401,7 +530,7 @@ function render(){
     banner.replaceChildren(el('strong','',heading),el('span','',summary.length>250?summary.slice(0,250).replace(/\s+\S*$/,'')+'…':summary),btn('link','Read full text ↗',()=>article(heading,latest)));
   }
   $('signals').replaceChildren(...flags.map(t=>el('div','signal',t)));
-  team();feed();summary();records();history();clock();
+  team();feed();summary();machine();records();clock();
   if(state.current&&state.stage==='complete'&&state.next_brief){
     text('brief','Read next assignment ↗');
     $('brief').onclick=()=>article('Next assignment',state.next_brief);
@@ -412,8 +541,17 @@ function render(){
 }
 function changeTab(name){
   tab=name;
-  for(const t of ['activity','evidence','history'])$(t).hidden=t!==tab;
-  gallery();
+  const board=!!state?.research;
+  $('research').hidden=!board||tab==='history';
+  $('overview').hidden=tab!=='activity';
+  $('studyEvidence').hidden=tab!=='evidence';
+  $('archive').hidden=board||tab==='history';
+  $('archiveHeading').hidden=tab!=='activity';
+  $('history').hidden=tab!=='history';
+  $('activity').hidden=tab!=='activity';
+  $('evidence').hidden=tab!=='evidence';
+  if(board)studyMedia();
+  else if(tab==='evidence'&&!$('gallery').childElementCount)gallery();
   document.querySelectorAll('nav button').forEach(b=>{b.classList.toggle('on',b.dataset.tab===tab);b.setAttribute('aria-pressed',b.dataset.tab===tab)});
 }
 let latestRequest,hostRequest;
@@ -436,9 +574,18 @@ async function load(){
       state=next;roleInfo(role);modal.scrollTop=offset;
     }
     state=next;render();
-    $('offline').hidden=true;const held=state.stage==='hold'||state.service.paused||state.service.active==='failed';
+    $('offline').hidden=true;
+    if(state.research){
+      const r=state.research;
+      const problem=r.teams.some(t=>t.status==='check needed');
+      const working=r.teams.some(t=>t.status==='running')||r.checking;
+      text('live',problem?'Check needed':working?'Live':r.next?'Scheduled':'Idle');
+      $('live').className=problem?'':working?'ok':'muted';
+      return;
+    }
+    const held=state.stage==='hold'||state.service.paused||state.service.active==='failed';
     text('live',state.current===false?'Archive':held?'Attention':state.active?'Live':state.stage==='complete'?'Between cycles':'Connected');
-    $('live').className=held?'':'ok';
+    $('live').className=state.current===false?'muted':held?'':'ok';
   }catch(e){
     if(request!==latestRequest)return;
     text('live','Offline');$('live').className='';$('offline').hidden=false;
@@ -447,12 +594,12 @@ async function load(){
   }finally{clearTimeout(timer);if(request===latestRequest)latestRequest=null}
 }
 function selectCycle(id){
-  selected=id===state.history[0].id?'':id;
-  changeTab('activity');load();window.scrollTo(0,0);
+  selected=id;
+  tab='activity';load();window.scrollTo(0,0);
 }
 document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>changeTab(b.dataset.tab));
 $('refresh').onclick=refresh;
-$('back').onclick=()=>selectCycle(state.history[0].id);
+$('back').onclick=$('historyHome').onclick=()=>selectCycle('');
 $('brief').onclick=()=>article('Assignment · '+state.decision,state.brief);
 $('allfiles').onclick=()=>changeTab('evidence');
 $('review').onclick=()=>changeTab('evidence');
@@ -526,7 +673,7 @@ async function host(){
     if(data.cpu_seconds!=null){
       const load=data.research_cpus==null?'Sampling…':data.research_cpus.toFixed(3)+' CPUs';
       const line=pair('Research',load+' · '+data.cpu_seconds.toFixed(2)+' s');
-      line.title='Logical CPUs used during the sample and cumulative CPU time for the current service invocation';
+      line.title='Logical CPUs used during the sample and cumulative CPU time for the running services';
       $('cpuInfo').append(line);
     }
     $('ramInfo').replaceChildren(pair('RAM',gib(memory)+' / '+gib(data.total)+' GiB'),meter);

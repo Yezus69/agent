@@ -260,3 +260,16 @@ def test_large_neon_fallback_keeps_every_team_and_its_request():
     assert all(r["finding"].startswith("start ") and r["finding"].endswith(" end") for r in sent)
     assert all("excerpt" not in r["finding"] for r in rows)
     assert json.loads(ls.neon_packet("", rows[:1])) == rows[:1]
+
+
+def test_team_retains_late_falsification_and_sanitizes_machine_paths(board):
+    d = board / "peer4/evidence"
+    d.mkdir(parents=True)
+    (d / "findings.md").write_text("α" * 13500 + "\nVisual selector lost. token=private")
+    (d / "independent_prediction.md").write_text(
+        "/home/participant/.codex/worktrees/family-motor/agent/scripts/compare.py"
+    )
+    (d / "request.md").write_text("a" * 3400 + "surviving gains")
+    row = ls.brief("peer4")
+    assert "Visual selector lost" in row["finding"] and "private" not in row["finding"]
+    assert row["prediction"] == "scripts/compare.py" and row["request"].endswith("surviving gains")

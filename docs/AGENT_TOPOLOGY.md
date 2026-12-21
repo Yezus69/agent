@@ -69,3 +69,16 @@ The movement comparison selects frames with both view motion and stick activity.
 The [new practice ledger](../runs/lab/situated/20261220/travel/joint4/evidence/ledger.json) recorded 0 sustained sixth stars and 0 post-escape progress events for each player over 13 starts each. Both players received the same sequence of images up to and including the first different command in every pair. The [first trigger images](../runs/lab/situated/20261220/travel/incident/replay4/inputs-at-trigger.png) show three title screens and a pause screen. The recovery system could still affect menu use. The earliest change was 17.3 seconds into the second start.
 
 [Checking the visible star counts](../runs/lab/situated/20261220/travel/incident/replay4/counts.png) found zero stars in start 11 on both sides and in start 6 for recovery. Two of those starts passed the automatic check, which relies on HUD visibility or progress. Keep all 26 starts. Conditioning on successful file selection could hide a failure caused by the intervention. These observations concern the first training round only.
+
+## Feedback, choice and survival
+
+The [independent replay](../runs/lab/situated/20261220/travel/incident/study3-clip/shared-trigger.json) examined 52 Study 3A pairs from 13 reused practice seeds. In 47 pairs the recovery system fired, with identical controls before the first trigger and identical images through it. The comparison includes a trigger that left the command unchanged. In the other five pairs there was no trigger. The trigger could occur in a menu or during ordinary play.
+
+| After the first trigger | Control gained coins without a life lost | Recovery gained coins without a life lost |
+| --- | --- | --- |
+| 30 seconds | 1/47 | 0/47 |
+| 60 seconds | 0/47 | 0/47 |
+
+This is an exploratory comparison using screen-derived counts. [The selected video](../runs/lab/situated/20261220/travel/incident/study3-clip/study3.mp4) shows two examples of progress later in the attempts. Neither establishes that the earlier intervention caused it. The [later score check](../runs/lab/situated/20261220/travel/incident/study3-clip/Study%203B%20-%20last%2030%20coin%20and%20star%20readings.png) found that Study 3B round 4, start 9 recorded zero coins for recovery even though the screen showed three coins for the last 24 frames. Preserve the original score and audit the measurement separately.
+
+Three follow-ups have distinct jobs. Study5 reproduces what can be predicted from the first half-second following an action. Peer5 holds the options and random draws constant and tests whether the learner picks a different continuation when that feedback is withheld or exchanged. Effect5 independently checks later outcomes against video. A changed choice alone cannot show it was better. On histories where only one continuation was played, the outcome of another action remains unknown.

@@ -12,42 +12,68 @@
 <body>
 <header><div class="wrap top">
   <div class="brand"><svg width="33" height="34" viewBox="0 0 34 34" fill="none" aria-hidden="true"><path d="M29 7H14L4 17l10 10h15M29 12H16l-5 5 5 5h13M29 17H18" stroke="currentColor" stroke-width="3.1" stroke-linejoin="round"/></svg>Couch<span>Research</span></div>
-  <nav aria-label="Dashboard"><button data-tab="activity">Activity</button><button data-tab="evidence">Evidence</button><button data-tab="history">History</button></nav>
+  <nav aria-label="Dashboard"><button data-tab="activity" id="homeTab">Overview</button><button data-tab="evidence">Evidence</button><button data-tab="history">History</button></nav>
   <div class="sync"><span id="live" role="status">Connecting</span><time id="clock"></time><button id="refresh" title="Refresh now" aria-label="Refresh now">↻</button></div>
 </div></header>
 <main class="wrap">
   <div id="offline" role="alert" hidden></div>
   <section id="empty">Connecting to the research supervisor…</section>
   <section id="main" hidden>
-    <section class="panel" id="research" hidden>
-      <div class="panelhead"><h2>SM64 · Learning to recover in play</h2><span id="researchTime" class="small"></span></div>
-      <div id="researchTeams"></div>
-      <div id="researchReviews"></div>
-    </section>
-    <section class="panel" id="practice" hidden>
-      <div class="panelhead"><h2>Autonomous practice · SM64</h2><span class="tag" id="practiceStatus"></span></div>
-      <div id="practiceStats"></div>
-      <div class="small" id="practiceNote"></div>
-    </section>
-    <button id="program" hidden></button>
-    <details id="highlights" hidden>
-      <summary id="highlightsLabel">Selected gameplay</summary>
-      <div id="highlightsList"></div>
-    </details>
+    <div id="research" hidden>
+      <section id="overview">
+        <div class="studyIntro">
+          <div>
+            <div class="kicker"><span>Super Mario 64</span><b>/</b>Self-play research</div>
+            <h1>Learning from mistakes</h1>
+            <p class="question">Does seeing the result of one action help the player choose a better next move?</p>
+            <div id="studyStats"></div>
+            <span id="studyNote" class="small"></span>
+            <button id="comparison" hidden><span>Coin gains without a life lost in 60s ↗</span><span id="compareScore"></span></button>
+          </div>
+          <div id="spotlight"></div>
+        </div>
+        <div class="sectionbar">
+          <h2>Research team <span id="runningCount"></span></h2>
+          <button id="roster" class="link">All investigations ↗</button>
+        </div>
+        <div id="leaders"></div>
+        <section class="mapPanel">
+          <div class="mapLabels"><span>Independent reviews</span><span>Findings from play</span><span>Follow-up tests</span></div>
+          <div id="teamMap"></div>
+        </section>
+        <div id="remaining"></div>
+        <div class="sectionbar"><h2>Research log</h2><span id="researchTime" class="small"></span></div>
+        <div class="below">
+          <section class="panel"><div class="panelhead"><h2>Lead decisions</h2><span id="leadCount" class="small"></span></div><div id="researchReviews"></div></section>
+          <div id="machine"></div>
+        </div>
+      </section>
+      <section id="studyEvidence" hidden>
+        <div class="sectionbar"><h1>Gameplay &amp; evidence</h1><button id="program" class="link" hidden>Earlier field notes ↗</button></div>
+        <div class="records">
+          <section class="panel"><div class="panelhead"><h2>Investigations</h2><span class="small" id="studyCount"></span></div><div id="researchTeams"></div></section>
+          <section class="panel"><div class="panelhead"><h2>Published recordings</h2><label class="filter"><input type="checkbox" id="moviesOnly"> Videos only</label></div><div id="studyMedia"></div></section>
+        </div>
+      </section>
+    </div>
+    <div id="archive" hidden>
+      <div id="archiveBar" hidden><button id="back">← Current research</button><span id="archiveContext" class="small"></span></div>
+      <div id="archiveHeading">
     <div class="heading">
-      <div><div class="kicker"><span id="cycle"></span><b>/</b><span id="decision"></span><b>/</b>SM64<button id="back" hidden>Return to latest ↗</button></div>
+      <div><div class="kicker"><span id="cycle"></span><b>/</b><span id="decision"></span><b>/</b>SM64</div>
       <h1 id="title"></h1>
       <button id="brief" class="link">Read assignment <span>↗</span></button></div>
       <div class="timebox"><div class="eyebrow" id="elapsedText">Cycle time</div><div class="timer" id="elapsed"></div><div class="muted" id="schedule"></div></div>
     </div>
     <div id="steps" aria-label="Research stages"></div>
     <div id="signals" role="status"></div>
+      </div>
     <section id="activity">
       <div id="outcome" hidden></div>
       <div class="layout">
         <div class="stack">
           <section class="panel"><div class="panelhead"><h2>Research team</h2><span class="small" id="activecount"></span></div><div id="team"></div></section>
-          <section class="panel"><div class="panelhead"><h2>Workstation</h2><span id="disk" class="small"></span></div><div id="host"><div class="quiet">Reading CPU and memory…</div></div><div id="resources"></div></section>
+          <section id="workstation" class="panel"><div class="panelhead"><h2>Workstation</h2><span id="disk" class="small"></span></div><div id="host"><div class="quiet">Reading CPU and memory…</div></div><div id="resources"></div></section>
         </div>
         <div class="stack">
           <section class="panel focus">
@@ -72,7 +98,15 @@
       <div class="records"><section class="panel"><div class="panelhead"><h2>Scientific record</h2></div><div id="docs"></div></section>
       <section class="panel"><div class="panelhead"><h2>Captured play</h2><span id="filecount" class="small"></span><label class="filter"><input type="checkbox" id="films"> Videos only</label></div><div id="gallery"></div></section></div>
     </section>
-    <section id="history" hidden><div class="panel"><div class="panelhead"><h2>Research cycles</h2><span class="small">Newest first · workstation time</span></div><div id="cycles"></div></div></section>
+    </div>
+    <section id="history" hidden>
+      <div class="sectionbar"><h1>History</h1><button class="link" id="historyHome">← Current research</button></div>
+      <section class="panel" id="practice" hidden>
+        <div class="panelhead"><h2>Earlier SM64 practice</h2><span class="tag" id="practiceStatus"></span></div>
+        <div id="practiceStats"></div>
+        <div class="small" id="practiceNote"></div>
+      </section>
+      <div class="panel"><div class="panelhead"><h2>Research cycles</h2><span class="small">Newest first · workstation time</span></div><div id="cycles"></div></div></section>
     <aside class="mission"><strong>Long-term test</strong><span>Does experience reduce the cost of learning an unfamiliar task while preserving earlier skills?</span><button class="link" id="mission">Research goals ↗</button></aside>
   </section>
 </main>

@@ -249,3 +249,60 @@ def test_public_review_shows_evidence_routes_not_internal_packets(study, monkeyp
     assert "Which file?" in output["reviews"][0]["body"]
     assert "private context" not in str(output)
     assert "rival3" in str(output) and "belief" in str(output)
+
+
+def test_research_and_latest_archived_cycle_are_distinct(study, monkeypatch):
+    path = study / "state.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | dict(stage="hold", audit="HOLD")))
+    monkeypatch.setattr(dashboard, "research_teams", lambda _: dict(teams=[dict(name="joint4", status="running")]))
+    monkeypatch.setattr(dashboard, "service", lambda: dict(active="failed", timer="waiting", result="exit-code"))
+    current = dashboard.snapshot()
+    assert current["id"] == "research" and current["research"]["teams"][0]["status"] == "running"
+    assert current["history"][0]["stage"] == "hold"
+    assert not {"alerts", "stage", "service", "audit", "roles"}.intersection(current)
+    archive = dashboard.snapshot(study.name)
+    assert not archive["current"] and archive["research"] is None
+    assert archive["stage"] == "hold"
+    assert any("HOLD" in s for s in archive["alerts"])
+    assert not any("exit-code" in s for s in archive["alerts"])
+
+
+def test_no_legacy_cycles_required_for_research(study, monkeypatch):
+    monkeypatch.setattr(dashboard, "index", lambda: [])
+    monkeypatch.setattr(dashboard, "research_teams", lambda _: dict(teams=[], reviews=[dict(number=1)]))
+    assert dashboard.snapshot()["research"]["reviews"][0]["number"] == 1
+
+
+def test_shared_trigger_comparison_exposes_aggregate_evidence_only(tmp_path):
+    base = tmp_path / "incident/study3-clip"
+    base.mkdir(parents=True)
+    path = base / "shared-trigger.json"
+    control = dict(coin_gain=2, coin_gain_without_loss=1, raw="private")
+    recovery = dict(coin_gain=0, coin_gain_without_loss=0)
+    counts = dict(strong_single=control, learned_recovery=recovery)
+    pooled = {"pairs_assigned": 52, "triggered_pairs": 47, "distinct_seeds": 13, "300": counts, "600": counts}
+    path.write_text(json.dumps(dict(pooled=pooled, pairs=["unpublished"])))
+    result = dashboard.paired_outcomes(tmp_path)
+    assert result["paired"] == 47 and result["assigned"] == 52
+    assert [r["seconds"] for r in result["rows"]] == [30, 30, 60, 60]
+    assert "private" not in str(result) and "unpublished" not in str(result)
+    for bad in [True, -1, 3, 59, "2"]:
+        control["coin_gain_without_loss"] = bad
+        path.write_text(json.dumps(dict(pooled=pooled)))
+        assert dashboard.paired_outcomes(tmp_path) is None
+    path.unlink()
+    path.symlink_to(tmp_path / "record")
+    assert dashboard.paired_outcomes(tmp_path) is None
+
+
+def test_reviewed_summary_is_bound_to_exact_public_report(tmp_path):
+    path = tmp_path / "findings.md"
+    path.write_text("report")
+    entry = {"summary": "Count 3 out of 12. token=private", "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    result = dashboard.reviewed_summary(tmp_path, path, entry)
+    assert result.startswith("Count 3") and "private" not in result
+    link = tmp_path / "link"
+    link.symlink_to(path)
+    assert not dashboard.reviewed_summary(tmp_path, link, entry)
+    path.write_text("changed report")
+    assert not dashboard.reviewed_summary(tmp_path, path, entry)

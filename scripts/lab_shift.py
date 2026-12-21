@@ -29,6 +29,10 @@ UNITS = {
     "peer4": "Learning after arrival",
     "study4": "Transfer across situations",
     "effect4": "Does a change last after returning?",
+    "rival5": "Independent outcome audit",
+    "study5": "Reproduce the feedback signal",
+    "peer5": "Test the next decision",
+    "effect5": "Verify recovery on video",
 }
 TOGETHER = ["field", "motor", "belief", "crosscheck", "perception", "strategy"]
 CONSULTANTS = {
@@ -81,20 +85,23 @@ def locked(evidence):
     )
 
 
-def practice_counts(evidence):
+def practice_ledger(evidence):
     if evidence.is_symlink():
-        return ""
-    ledger = dash.data(evidence / "ledger.json")
+        return None
+    path = evidence / "ledger.json"
+    ledger = dash.data(path)
     runs = ledger.get("runs")
     if not isinstance(runs, list) or not runs:
-        return ""
+        return None
     keys = ("starts", "ticks", "all_start_sustained_6th_stars")
     if not all(isinstance(r, dict) and all(type(r.get(k)) is int and r[k] >= 0 for k in keys) for r in runs):
-        return ""
+        return None
     starts, ticks, gains = (sum(r[k] for r in runs) for k in keys)
     if starts != ledger.get("total_starts") or ticks != ledger.get("total_ticks") or gains > starts:
-        return ""
-    return f"Practice · {starts} starts · {ticks / 36000:.2f} body-hours · {gains} possible sixth stars"
+        return None
+    return dict(
+        starts=starts, ticks=ticks, hours=ticks / 36000, candidates=gains, batches=len(runs), time=dash.stamp(path)
+    )
 
 
 def brief(name):
@@ -108,22 +115,32 @@ def brief(name):
     live = dash.external(["systemctl", "--user", "is-active", unit]) == "active"
     evidence = folder / "evidence"
     current = name.endswith(("4", "5")) and name[:-1] in routing.SEATS
-    finding = dash.read(evidence / "findings.md", 24000 if current else 2500) if not evidence.is_symlink() else ""
+    finding = dash.read(evidence / "findings.md", 60000 if current else 2500) if not evidence.is_symlink() else ""
     if not finding and done:
         finding = dash.read(folder / "experiment.md", 2300)
     messages = list(public.messages)
     closed = name == "field" and not done and not live and reviewed_stop()
     if closed:
         finding = dash.read(BASE / "incident/closeout.md", 1500)
-    request = dash.read(evidence / "request.md", 3000 if current else 700) if not evidence.is_symlink() else ""
+    request = dash.read(evidence / "request.md", 8000 if current else 700) if not evidence.is_symlink() else ""
     prediction = ""
-    if not evidence.is_symlink() and name in {"peer4", "study4", "rival4", "effect4"}:
-        prediction = dash.read(evidence / "prediction.md", 10000) or dash.read(evidence / "design.md", 10000)
+    if not evidence.is_symlink() and current and not name.startswith("joint"):
+        prediction = (
+            dash.read(evidence / "prediction.md", 16000)
+            or dash.read(evidence / "independent_prediction.md", 16000)
+            or dash.read(evidence / "design.md", 16000)
+        )
     if not done and not live and not closed:
         finding = "Worker stopped without a verified handoff. Establish why before any dependent work."
     if closed or (not done and not live):
         messages = []
-    play = practice_counts(evidence) if name == "joint4" else ""
+    ledger = practice_ledger(evidence) if name == "joint4" else None
+    play = ""
+    if ledger:
+        play = (
+            f"Practice · {ledger['starts']} starts · {ledger['hours']:.2f} body-hours · "
+            f"{ledger['candidates']} possible sixth stars"
+        )
     return dict(
         name=name,
         title=UNITS.get(
@@ -138,6 +155,7 @@ def brief(name):
             dash.stamp(evidence / "ledger.json") if play else 0,
         ),
         play=play,
+        ledger=ledger,
         update=messages[-1] if messages else "",
         finding=dash.public(finding),
         prediction=dash.public(prediction),

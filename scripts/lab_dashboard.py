@@ -64,6 +64,7 @@ def external(cmd):
 
 
 def public(text):
+    text = re.sub(r"/home/[^/\s]+/\.codex/worktrees/[^/\s]+/agent/", "", text)
     text = re.sub(r"(?i)(bearer\s+|(?:token|secret|password|api[_-]?key)\s*[=:]\s*)\S+", r"\1[redacted]", text)
     text = re.sub(r"\b(?:sk-|ghp_|github_pat_|AIza)[A-Za-z0-9_-]{18,}", "[redacted]", text)
     return text.replace(str(WORK) + "/", "").replace(str(ROOT) + "/", "")
@@ -244,10 +245,18 @@ def utilization(before, after, threads):
 
 def service_cpu():
     group = Path("/sys/fs/cgroup/user.slice") / f"user-{os.getuid()}.slice" / f"user@{os.getuid()}.service"
-    record = group / "runs.slice/agent-research.service/cpu.stat"
+    if (LAB / "briefing/teams").is_file():
+        records = sorted(group.glob("app.slice/agent-family-*.service/cpu.stat"))
+    else:
+        records = [group / "runs.slice/agent-research.service/cpu.stat"]
+    if not records:
+        return None
     try:
-        values = dict(line.split() for line in record.read_text().splitlines())
-        return (record.stat().st_ino, int(values["usage_usec"]) / 1e6)
+        members = tuple(path.stat().st_ino for path in records)
+        micros = sum(
+            int(dict(line.split() for line in path.read_text().splitlines())["usage_usec"]) for path in records
+        )
+        return (members, micros / 1e6)
     except (OSError, ValueError, KeyError):
         return None
 
@@ -364,14 +373,61 @@ def briefing():
     return [] if root.is_symlink() else gallery(root / "evidence")
 
 
+def paired_outcomes(base):
+    """Expose only aggregate counts from the independently reviewed practice comparison."""
+    source = base / "incident/study3-clip/shared-trigger.json"
+    if source.resolve() != source:
+        return None
+    try:
+        pooled = data(source)["pooled"]
+        assigned, paired, seeds = (pooled[k] for k in ("pairs_assigned", "triggered_pairs", "distinct_seeds"))
+        if not all(type(n) is int and 0 < n <= assigned for n in (assigned, paired, seeds)):
+            return None
+        rows = []
+        for ticks in ("300", "600"):
+            for arm in ("strong_single", "learned_recovery"):
+                record = pooled[ticks][arm]
+                gains, retained = record["coin_gain"], record["coin_gain_without_loss"]
+                if type(gains) is not int or type(retained) is not int or not 0 <= retained <= gains <= paired:
+                    return None
+                rows.append(dict(seconds=int(ticks) // 10, arm=arm, gains=gains, retained=retained))
+        return dict(assigned=assigned, paired=paired, seeds=seeds, rows=rows)
+    except (KeyError, TypeError):
+        return None
+
+
+def reviewed_summary(base, source, entry):
+    if not isinstance(entry, dict) or not isinstance(entry.get("summary"), str):
+        return ""
+    try:
+        if (
+            not source.is_relative_to(base)
+            or source.resolve() != source
+            or not source.is_file()
+            or source.stat().st_size > 1000000
+        ):
+            return ""
+        if hashlib.sha256(source.read_bytes()).hexdigest() == entry.get("sha256"):
+            return public(entry["summary"][:340])
+    except (OSError, RuntimeError):
+        pass
+    return ""
+
+
 @lru_cache(maxsize=1)
 def research_teams(period):
     import lab_shift as shift
 
-    if not (LAB / "briefing/teams").is_file() or shift.BASE.resolve() != shift.BASE:
+    marker = LAB / "briefing/teams"
+    if not marker.is_file() or marker.is_symlink() or marker.parent.is_symlink() or shift.BASE.resolve() != shift.BASE:
         return None
     teams = shift.roster()
     teams.sort(key=lambda r: (r["status"] != "running", -r["last"]))
+    summaries = data(marker.parent / "summaries.json")
+    for team in teams:
+        name = team["name"]
+        if team["status"] == "finished" and name in summaries:
+            team["summary"] = reviewed_summary(shift.BASE, shift.BASE / name / "evidence/findings.md", summaries[name])
     reviews = []
     for i in range(7):
         folder = shift.BASE / (f"check{i}" if i else "kickoff")
@@ -390,6 +446,7 @@ def research_teams(period):
                 dict(
                     number=i,
                     body=note,
+                    summary=reviewed_summary(shift.BASE, folder / "review.md", summaries.get(folder.name)),
                     model=data(folder / "lead.usage.json").get("model", ""),
                     time=stamp(folder / "review.md"),
                 )
@@ -400,7 +457,15 @@ def research_teams(period):
         or (shift.BASE / "STOP").exists()
     ):
         next_at = None
-    return dict(teams=teams, reviews=reviews, next=next_at)
+    checking = external(["systemctl", "--user", "is-active", "agent-family-review.service"]) in ("active", "activating")
+    return dict(
+        teams=teams,
+        reviews=reviews,
+        next=next_at,
+        checking=checking,
+        total=len(shift.SLOTS),
+        comparison=paired_outcomes(shift.BASE),
+    )
 
 
 def practice_status():
@@ -551,24 +616,35 @@ def snapshot(which=None):
         entry = result_at(c.get("commit"))
         if entry:
             c["outcome"] = entry["id"] + " · " + entry["summary"][:240]
-    live = data(LAB / "status.json")
-    system = service()
-    system["paused"] = (LAB / "PAUSE").exists()
-    system["reason"] = live.get("reason", "")
     common = dict(
         history=cycles,
-        service=system,
         now=time.time(),
         free=round(shutil.disk_usage(ROOT).free / 1e9),
         gpus=devices(int(time.time() // 24)),
     )
+    if which is None and (research := research_teams(int(time.time() // 15))):
+        return common | dict(
+            id="research",
+            current=True,
+            research=research,
+            briefing=briefing(),
+            media=[],
+            program=public(read(LAB / "program.md", 8000)),
+            program_time=stamp(LAB / "program.md"),
+            practice=practice_status(),
+        )
+    live = data(LAB / "status.json")
+    system = service()
+    system["paused"] = (LAB / "PAUSE").exists()
+    system["reason"] = live.get("reason", "")
+    common["service"] = system
     if not cycles:
         return common
     selected = which or cycles[0]["id"]
     if selected not in {t["id"] for t in cycles}:
         raise KeyError
     folder = LAB / selected
-    current = selected == cycles[0]["id"]
+    current = which is None
     state = data(folder / "state.json")
     active = current and system["active"] == "running" and state.get("stage") not in {"complete", "hold"}
     evidence = folder / "evidence"
@@ -632,7 +708,7 @@ def snapshot(which=None):
         program_time=stamp(LAB / "program.md") if current else 0,
         briefing=briefing() if current else [],
         practice=practice_status() if current else None,
-        research=research_teams(int(time.time() // 15)) if current else None,
+        research=None,
         protocol=protocol,
         brief=public(brief),
         audit=state.get("audit"),
