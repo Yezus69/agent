@@ -360,6 +360,37 @@ def policy(repo, work, out, mode, temp):
     )
     if out.is_relative_to(stars):
         env.update(STAR_LAB=stars, SELF_PLAY=clean)
+        parts = out.relative_to(stars).parts
+        if len(parts) >= 3 and (stars / parts[0] / "competition.json").is_file():
+            job = stars / parts[0] / parts[1]
+            if job.name != "field" or out != job / "evidence":
+                paths.remove((repo / "binaries", 13))
+                env["CUDA_VISIBLE_DEVICES"] = ""
+            if job.name == "audit":
+                # Inspect raw play independently before seeing the authors' interpretations.
+                paths.remove((stars, 13))
+                paths.extend((p, 13) for p in stars.glob("round-*") if p.name < parts[0] and not p.is_symlink())
+                paths.append((job, 13))
+                field = job.parent / "field/evidence"
+                for record in field.rglob("run.json"):
+                    if record.resolve() == record:
+                        for key in (
+                            "inputs.npy",
+                            "rgb.npy",
+                            "actions.npz",
+                            "wire.npz",
+                            "verification.json",
+                            "run.json",
+                        ):
+                            f = record.parent / key
+                            if f.resolve() == f and f.is_file():
+                                paths.append((f, 4))
+            if job.name.startswith("build-"):
+                gpu = json.loads((job / "state.json").read_text())["gpu"]
+                if type(gpu) is not int or gpu not in range(3):
+                    raise ValueError("invalid build GPU lease")
+                env["CUDA_VISIBLE_DEVICES"] = str(gpu)
+                env["OMP_NUM_THREADS"] = env["OPENBLAS_NUM_THREADS"] = "8"
     return paths, env
 
 
@@ -384,6 +415,13 @@ TOOLS = [
 
 
 def call(params, paths, env):
+    # Re-evaluate before each call. The first inspection stays available for comparison.
+    out = Path(env["LAB_OUT"])
+    report = out / "first_read.md"
+    if out.parent.name == "audit" and "STAR_LAB" in env:
+        archive = (env["STAR_LAB"], 13)
+        if archive not in paths and report.resolve() == report and report.is_file() and report.stat().st_size:
+            paths.append(archive)
     args = params["arguments"]
     if params["name"] == "command":
         timeout = args.get("timeout_seconds", 120)

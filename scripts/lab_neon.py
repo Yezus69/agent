@@ -155,8 +155,8 @@ def consume(lines, log, temp, model, *, written_report=None):
     return answer, dict(provider="google", model=model, tools=counts, **usage)
 
 
-def run(folder, prompt, work, root, timeout, model=MODEL):
-    out = folder / "evidence"
+def run(folder, prompt, work, root, timeout, model=MODEL, *, evidence=None):
+    out = evidence if evidence is not None else folder / "evidence"
     text = f"""Use mcp_lab_command(cmd) for ALL file reads and changes in {work}. This is the command working
 directory. Never use the built-in terminal or file editors. Keep shell responses brief. The evidence folder is
 {out}, also $LAB_OUT. Use mcp_lab_image(path) followed by read_file(Path) on its returned preview. You must
@@ -187,6 +187,13 @@ verify gameplay visually. Give public updates with mcp_lab_progress(message). Ne
                 report = out / "findings.md" if folder.is_relative_to(root / "runs/lab/stars/blank01") else None
                 reply, usage = consume(lines, log, temp, model, written_report=report)
                 require(proc.wait() == 0, "Neon CLI failed")
+    if evidence is not None:
+        # Preserve a validated delivery even if the service dies while publishing its two files.
+        staged = folder / "delivery.tmp"
+        staged.write_text(json.dumps(dict(answer=reply, usage=usage)))
+        staged.replace(folder / "experiment.delivery.json")
     (folder / "experiment.usage.json").write_text(json.dumps(usage, indent=2))
-    (folder / "experiment.md").write_text(reply)
+    staged = folder / "reply.tmp"
+    staged.write_text(reply)
+    staged.replace(folder / "experiment.md")
     return reply

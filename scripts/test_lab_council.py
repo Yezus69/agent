@@ -151,7 +151,7 @@ def test_google_research_uses_only_neon():
     import lab_neon
 
     assert lab_neon.MODEL == "gemini-4-neon-xhigh"
-    assert council.MODELS == {"google": "gemini-4-neon-high"}
+    assert council.MODELS == {"google": "gemini-4-neon-high", "neon": lab_neon.MODEL}
     assert all("Neon" in lab_cycle.ROSTER[role]["model"] for role in ("experiment", "google"))
 
 

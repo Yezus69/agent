@@ -1,0 +1,89 @@
+# Competing architectures for one embodied learner
+
+**The first required game result is a new, persistent star from a blank save.** A useful mechanism
+must also explain what changes after a failed attempt and what carries over to a different approach.
+Follow [AGENTS.md](../AGENTS.md). Read the [previous failures](FAILED.md) and the
+[paired blank-save evidence](BLANK_SKILLS.md) before spending compute. Work only in SM64.
+
+## The transfer question
+
+A family wants French omelettes in an unfamiliar kitchen. What remembers who wants what? How does
+the learner discover usable ingredients, recognize a missing tool, infer how the equipment responds,
+and recover when its prediction fails? Can it use what it learned with a different pan? In another
+game the surprise might be an unfamiliar move or a changing opponent. These are design questions.
+A game result alone cannot establish transfer to physical manipulation or safe operation in a home.
+
+## Teams and decisions
+
+| Program | Claim to test |
+| --- | --- |
+| Physical prediction | Predictions about body motion and contact help select a correction despite camera changes. |
+| Foundation model transfer | General pretrained knowledge materially improves the first attempt and can be revised through experience. |
+| Learning to experiment | Learning from a deliberately chosen intervention improves the next decision at equal cost. |
+| Memory and reasoning | Earlier evidence changes an appropriate response to an ambiguous observation while the original request persists. |
+| Independent challenger | A rival account can explain or improve on the strongest result with fewer assumptions. |
+
+The [program definitions](../scripts/star_programs.py) rotate authors across rounds. Each program owns a
+hypothesis about the complete learner and one decisive implementation test. All start from the same
+packet of prior evidence. No proposal has tools or another current proposal in its prompt. A separate
+reviewer receives the sealed prediction and a competing perspective. When available the review also
+receives the competing proposal. The reviewer identifies a counterexample, control and revision.
+
+A build uses a fresh workspace and an assigned GPU. A lead challenge in
+`round-NNNN/lead/build-PROGRAM.md` can release a build once its proposal is complete. An outstanding
+peer review still goes to the builder and the selector. A locked test remains unchanged. The
+selector must compare the surviving results, credit complementary discoveries and can reject every
+candidate. Give the integrator the decisive prediction, executable artifact and negative evidence.
+Compare an integrated candidate with its best individual contributor at matched experience and include
+a memory or correction ablation. Record which prediction or decision changed through collaboration.
+Count all proposals, attempts and shared data when comparing team cost. A larger team by itself
+does not demonstrate improved research efficiency.
+
+One field integrator holds the only game lease. It can change the execution architecture. It must
+record the learner's own decisions, compare against a credible baseline and keep real-time decisions
+separate from repeated commands. No game-specific controller, authored route, placement, old save
+or model playing the game. Only verified unassisted practice may be used in training. Do not use
+controls, exams, or held-out approaches to fit or promote a learner. A distinct evaluator sees
+the raw batches first and writes `first_read.md` before access to the current field narrative. File
+names can reveal conditions, so report any unblinding. A closing synthesis informs the next
+question. Free prose is evidence. It cannot change the schedule, permissions, prices or launch code.
+
+## Reading the campaign
+
+The [dashboard](http://100.126.86.116:8765/) shows the roster and recoveries. Use the owner's
+private network. The most recent recording may come from a prior round. The supervisor publishes
+the field recording after it settles. Report frozen paced gameplay, new seeds, retention and latency
+before any claim of competence. A practice result is a diagnostic.
+
+The campaign lives in `runs/lab/stars/blank01`. Each round has a frozen `baseline.md`, a
+`competition.json` roster and a public direction. The director can add a question under
+`lead/JOB.md` before a downstream job starts, and record findings in `lead/debrief.md`. Keep
+issues and evidence separate from instructions. The director can use a numbered `review-NN.md`
+in an active builder's directory before a study is locked. Never change a locked protocol.
+
+Each job has independent state, `attempt-NN` directories, original public responses and receipts.
+The original provider response is preserved without a prose-length requirement. Delivery recovery
+precedes any retry. The canonical experiment report and usage are published once. A failed attempt
+may get one recovery. The old attempts remain. When gameplay already started, automatic field
+recovery can only inspect it and produce a report in a fresh directory. It gets no executable.
+Finished branches do not repeat when another fails. Missing or rejected evidence never proves a
+gain. See [star_evidence.py](../scripts/star_evidence.py) for candidate lineage, ordinary reboot,
+independent acceptance and evidence-bound rejection.
+
+## Operations
+
+- `agent-stars-watch.timer` checks work locally about every 30 seconds. `agent-stars-watch.service`
+  uses a nonblocking supervisor lock. Job services have separate memory limits. The worker logs,
+  `state.json` and `watch.json` distinguish active work, waiting, retries and unresolved failures.
+- Claude Fable and Opus use single, tool-free Max research turns with explicit model checks,
+  separate locks, capacity checks and receipts. The old tool-enabled Claude hold stays in place.
+  Max preflight is a reserve check. Account credit settings are unchanged. Neon uses the signed-in
+  Google plan with credits disabled. It implements, tests and audits in isolated workspaces. Model
+  calls for research are separate from the player's inference.
+- The timer checks capacity before dispatch. Leave at least 150 GB free and the existing subscription
+  reserves intact. Work waits on unavailable capacity. A failed provider can be replaced on a text
+  task. An integrity error holds collection. An entire round without any verified delivery requires
+  investigation. The owner can pause new work with `blank01/STOP` or `runs/lab/autonomy/PAUSE`.
+  Preserve active evidence. Never remove a hold just to make a status indicator green.
+- Tests run without launching paid models. Use `PYTHONPATH=.:scripts ~/venvs/gpu/bin/python -B -m pytest
+  -q scripts/test_star_*.py scripts/test_lab_*.py`. Avoid timing tests during real play.

@@ -91,7 +91,7 @@ def run(folder, prompt, work, root, timeout, model):
         item = dict(type="agent_message", phase="commentary", text="Examining the evidence on the Claude subscription.")
         publish(stream, json.dumps(dict(type="item.completed", item=item)) + "\n")
 
-    with (base / "claude.lock").open("a") as lock:
+    with (base / f"{model}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         publish(folder / "experiment.prompt", text)
         if (reply := recover(folder, model)) is not None:
