@@ -63,3 +63,17 @@ def test_update_is_active_only_and_uses_alignment():
         train(patches, depth, actions + 2, vectors, points, y)
     with pytest.raises(ValueError):
         train(patches, depth, actions, vectors, points, y[:, :3])
+
+
+def test_invalid_depth_has_no_leverage_on_bearing():
+    from couch.brain.approach import Approach
+
+    model = Approach(torch.tensor([1.0, 0.0]), torch.eye(2))
+    patches = torch.tensor([[[[1.0, 0.0], [1.0, 0.0], [1.0, 0.0]]]])
+    for missing in (float("inf"), float("nan"), 0.0, -2.0):
+        depth = torch.tensor([[1.0, 1.0, missing]])
+        xyz, mass = model.locate(patches, depth)
+        torch.testing.assert_close(xyz, torch.tensor([[-1 / 3, 0.0, 1.0]]))
+        assert 0 < mass < 1
+        xyz, mass = model.locate(patches, depth.fill_(missing))
+        assert torch.equal(xyz, torch.zeros_like(xyz)) and mass.item() == 0

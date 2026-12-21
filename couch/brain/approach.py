@@ -35,10 +35,15 @@ class Approach(nn.Module):
         rays = view_rays(h, w, device=patches.device)
         affinity = patches.reshape(n, h * w, d) @ self.query
         distribution = (affinity * math.sqrt(d)).softmax(-1)
-        disparity = disparity.reshape(n, h * w).clamp_min(torch.finfo(patches.dtype).eps)
-        relative_depth = disparity.median(-1, keepdim=True).values / disparity
-        xyz = (distribution * relative_depth) @ rays
-        support = (distribution * affinity).sum(-1).relu()
+        # Pool inverse depth before inversion. A sky patch must not pull the object out to infinity.
+        disparity = disparity.reshape(n, h * w)
+        valid = torch.isfinite(disparity) & (disparity > 0)
+        visible = distribution * valid
+        scale = torch.nanmedian(disparity.masked_fill(~valid, torch.nan), dim=1, keepdim=True).values
+        inverse = (visible * disparity.masked_fill(~valid, 0)).sum(1, keepdim=True)
+        depth = torch.where(inverse > 0, scale / inverse, 0.0)
+        xyz = (visible @ rays) * depth
+        support = (visible * affinity).sum(-1).relu()
         return xyz, support
 
     def effects(self, xyz):

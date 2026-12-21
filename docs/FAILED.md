@@ -1784,3 +1784,24 @@ only after it agrees with it on the planner's own pools (the WM foot cost ran ag
   index the command after its picture, and verify whether a useful response persists across the next
   interaction. [Replay](../runs/lab/stars/blank01/round-0007/lead/teacher/stream_result.md)
   and [native review](../runs/lab/stars/blank01/round-0007/lead/teacher/native/report.md).
+
+- **A teacher changed actions but did not teach entry (Act 01, 12-21).** After eight blank practice
+  starts, Helium's 21 movement estimates and single approximate object annotation trained a shared
+  camera-relative value update. All eight first changes in issued input occurred before active play.
+  Raising the support requirement still allowed corrections during dialogue. In a separate exploratory
+  comparison using the prior context reader to delay evaluation, four starts first changed during
+  apparent ordinary play, one during a flyover, three never. No confirmed entries in any arm. On the
+  3,600 decisions replayed from this last arm, reflecting the estimated target changed 82 samples,
+  fixing its forward depth at one changed five. Attention kept returning a location when the target
+  left the picture. A sky patch with zero estimated disparity could dominate the inferred range.
+  Pooling valid disparities before inversion repaired the numerical spike offline. It does not solve
+  occlusion, reachability or contact. [Comparison, limits and cost](../runs/lab/stars/blank01/round-0007/lead/active/report.md).
+
+- **Identical pictures do not establish loss of the input stream (Round 7, 12-21).** The independent
+  field training capture acknowledged every pad. Start 0 had identical native images from tick 115
+  onward in a file menu. Four near-equal pictures made the field actor invalidate the observation
+  and issue neutral forever, including the last 1,681 decisions. No active movement opportunity in
+  any of those three training starts. Keep evidence of stillness, and separate it from delivery
+  failure. A [proposed change](../runs/lab/stars/blank01/round-0007/lead/active/still-followup.patch)
+  restored eligibility in a [predicate replay](../runs/lab/stars/blank01/round-0007/lead/active/still.json).
+  It was not applied to the locked trial. There is no gameplay or menu-recovery claim.
