@@ -24,12 +24,20 @@ def team(tmp_path, monkeypatch):
     result = dict(
         type="result",
         subtype="success",
+        is_error=False,
+        permission_denials=[],
+        stop_reason="end_turn",
         num_turns=1,
         result="  Proposal " * 1000 + "done\n",
         usage=dict(input_tokens=1800, output_tokens=3201, private="private"),
     )
     message = dict(content=[dict(type="thinking", thinking="private")])
-    events = [dict(type="assistant", message=message), dict(type="rate_limit_event", rate_limit_info=meter), result]
+    events = [
+        dict(type="system", subtype="init", tools=[]),
+        dict(type="rate_limit_event", rate_limit_info=meter),
+        dict(type="assistant", message=message),
+        result,
+    ]
 
     def cli(cmd, *, env, **kwargs):
         assert "private" not in str(env)
@@ -65,7 +73,9 @@ def team(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("model", research.MODELS)
-def test_max_effort_single_tool_free_turn(team, model):
+@pytest.mark.parametrize("turns", [1, 2, 3])
+def test_max_effort_single_tool_free_request(team, model, turns):
+    team.result.update(num_turns=turns)
     answer = team.run(model)
     assert answer == team.result["result"]
     assert team.invoke.call_count == 2
@@ -83,6 +93,8 @@ def test_max_effort_single_tool_free_turn(team, model):
     assert usage["output_tokens"] == 3201 and usage["isUsingOverage"] is False
     assert usage["used_percent"] == team.preflight.return_value
     assert usage["tools"] == {}
+    assert usage["num_turns"] == turns and usage["requested_turns"] == 1
+    assert research.valid_usage(usage, model)
     assert (team.folder / "experiment.md").read_text() == (team.folder / "evidence/findings.md").read_text() == answer
     assert (team.lab / "CLAUDE_HOLD").read_text() == "Do not run a long Claude job"
     assert not (team.lab / "CLAUDE_REVIEW_HOLD").exists()
@@ -151,7 +163,7 @@ def test_uncertain_delivery_holds_only_claude_without_raw_stream(team, fault):
         case "bad_status":
             team.meter.update(status="rejected")
         case "turns":
-            team.result.update(num_turns=2)
+            team.result.update(num_turns=True)
     with pytest.raises(RuntimeError):
         team.run()
     assert (team.lab / "CLAUDE_REVIEW_HOLD").exists() and not (team.lab / "PAUSE").exists()
@@ -215,7 +227,7 @@ def test_nonzero_exit_keeps_only_usage_and_error_class(team):
 @pytest.mark.parametrize(
     "bad,reason,turns,denials",
     [
-        (dict(num_turns=3), "turn count", 3, 0),
+        (dict(num_turns=0), "turn count", 0, 0),
         (dict(num_turns=None), "turn count", None, 0),
         (dict(permission_denials=["private"]), "permission denial", 1, 1),
         (dict(modelUsage={"other": {}}), "billing model mismatch", 1, 0),
@@ -237,6 +249,141 @@ def test_rejected_final_answer_survives_without_becoming_research(team, bad, rea
     assert not (team.folder / "evidence/findings.md").exists()
     assert (team.lab / "CLAUDE_REVIEW_HOLD").is_file()
     assert team.invoke.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing_rate",
+        "missing_denials",
+        "missing_completion",
+        "denial",
+        "tool",
+        "tool_result",
+        "enabled",
+        "missing_assistant",
+        "missing_init",
+        "duplicate_init",
+        "parent_tool",
+        "message_error",
+        "error",
+        "failed",
+        "billing",
+        "overage",
+        "duplicate",
+        "stop",
+        "truncated",
+        "error_list",
+        "no_usage",
+        "empty_usage",
+        "missing_input",
+        "zero_output",
+        "invalid_output",
+    ],
+)
+def test_multiple_turns_require_verified_tool_free_success(team, fault):
+    team.result.update(num_turns=2)
+    match fault:
+        case "missing_rate":
+            team.events.pop(1)
+        case "missing_denials":
+            team.result.pop("permission_denials")
+        case "missing_completion":
+            team.result.pop("is_error")
+        case "denial":
+            team.result.update(permission_denials=["private"])
+        case "tool":
+            team.message["content"].append(dict(type="server_tool_use"))
+        case "tool_result":
+            team.events.insert(1, dict(type="user", message=dict(content=[dict(type="tool_result")])))
+        case "enabled":
+            team.events[0].update(tools=["Bash"])
+        case "missing_assistant":
+            team.events.pop(2)
+        case "missing_init":
+            team.events.pop(0)
+        case "duplicate_init":
+            team.events.insert(0, team.events[0])
+        case "parent_tool":
+            team.events[2].update(parent_tool_use_id="private")
+        case "message_error":
+            team.message.update(error="private")
+        case "error":
+            team.result.update(is_error=True)
+        case "failed":
+            team.result.update(subtype="error_max_turns")
+        case "billing":
+            team.result.update(modelUsage={"wrong": {}})
+        case "overage":
+            team.meter.update(isUsingOverage=True)
+        case "duplicate":
+            team.events.append(team.result)
+        case "stop":
+            team.result.update(stop_reason="max_tokens")
+        case "truncated":
+            team.message.update(stop_reason="max_tokens")
+        case "error_list":
+            team.result.update(errors=["private"])
+        case "no_usage":
+            team.result.pop("usage")
+        case "empty_usage":
+            team.result.update(usage={})
+        case "missing_input":
+            team.result["usage"].pop("input_tokens")
+        case "zero_output":
+            team.result["usage"].update(output_tokens=0)
+        case "invalid_output":
+            team.result["usage"].update(output_tokens=True)
+    with pytest.raises(RuntimeError):
+        team.run()
+    assert not (team.folder / "experiment.delivery.json").exists()
+    assert (team.lab / "CLAUDE_REVIEW_HOLD").is_file()
+    assert "private" not in (team.folder / "experiment.error.json").read_text()
+
+
+def test_extended_delivery_requires_complete_new_receipt(team):
+    team.result.update(num_turns=2)
+    team.run()
+    usage = json.loads((team.folder / "experiment.usage.json").read_text())
+    for missing in (
+        "requested_turns",
+        "subtype",
+        "is_error",
+        "denial_count",
+        "rate_verified",
+        "billing_model_matches",
+        "output_tokens",
+        "input_tokens",
+        "tools",
+        "rateLimitType",
+    ):
+        partial = usage.copy()
+        partial.pop(missing)
+        assert not research.valid_usage(partial, usage["model"])
+    assert not research.valid_usage(dict(usage, num_turns=True), usage["model"])
+    assert not research.valid_usage(dict(usage, stop_reason="max_tokens"), usage["model"])
+    assert not research.valid_usage(dict(usage, denial_count=1), usage["model"])
+    assert not research.valid_usage(dict(usage, isUsingOverage=True), usage["model"])
+    legacy = usage.copy()
+    legacy.update(num_turns=1)
+    for key in (
+        "requested_turns",
+        "subtype",
+        "is_error",
+        "stop_reason",
+        "denial_count",
+        "rate_verified",
+        "billing_model_matches",
+    ):
+        legacy.pop(key)
+    assert research.valid_usage(legacy, usage["model"])
+    assert not research.valid_usage(dict(legacy, num_turns=2), usage["model"])
+
+
+def test_regular_review_still_rejects_multiple_turns(team):
+    team.result.update(num_turns=2)
+    with pytest.raises(RuntimeError, match="turn count"):
+        lab_peers.review("claude-plan", "Review only", {})
 
 
 def test_public_result_saved_before_validation_even_with_a_bad_stream(team):

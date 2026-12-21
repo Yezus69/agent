@@ -1,4 +1,4 @@
-"""One guarded Max research turn with durable, replayable public output."""
+"""One guarded Max research request with durable, replayable public output."""
 
 import fcntl
 import json
@@ -30,20 +30,15 @@ def publish(path, data):
                 raise RuntimeError(f"Conflicting Claude artifact {path.name}") from None
 
 
-def recover(folder, model):
-    """Restore a verified response interrupted before publication. Never call the provider."""
-    path = folder / "experiment.delivery.json"
-    if not path.exists():
-        return None
-    if path.resolve() != path or (folder / "evidence").is_symlink():
-        raise RuntimeError("Unsafe Claude delivery path")
-    try:
-        delivery = json.loads(path.read_text())
-        answer, usage = delivery["answer"], delivery["usage"]
-        rates = usage["used_percent"]
-    except (KeyError, ValueError, TypeError):
-        raise RuntimeError("Invalid Claude delivery receipt") from None
-    if not (
+def valid_usage(usage, model):
+    """A legacy single-turn delivery predates the explicit request and result fields."""
+    if not isinstance(usage, dict):
+        return False
+    rates = usage.get("used_percent")
+    turns = usage.get("num_turns")
+    legacy = turns == 1 and "requested_turns" not in usage
+    denials = usage.get("denial_count", 0 if legacy else None)
+    return (
         model in MODELS
         and usage.get("model") == model
         and usage.get("provider") == "claude-plan"
@@ -55,11 +50,34 @@ def recover(folder, model):
         and usage.get("status") == "allowed"
         and usage.get("isUsingOverage") is False
         and usage.get("rateLimitType") in ("five_hour", "seven_day")
-        and usage.get("num_turns") == 1
+        and type(turns) is int
+        and turns > 0
+        and lab_peers.valid_token_counts(usage)
         and usage.get("tools") == {}
-        and isinstance(answer, str)
-        and answer.strip()
-    ):
+        and usage.get("rate_verified", legacy) is True
+        and usage.get("billing_model_matches", legacy) is True
+        and type(denials) is int
+        and denials == 0
+        and (legacy or (type(usage.get("requested_turns")) is int and usage["requested_turns"] == 1))
+        and usage.get("subtype", "success" if legacy else None) == "success"
+        and usage.get("is_error", False if legacy else None) is False
+        and usage.get("stop_reason") in (None, "end_turn")
+    )
+
+
+def recover(folder, model):
+    """Restore a verified response interrupted before publication. Never call the provider."""
+    path = folder / "experiment.delivery.json"
+    if not path.exists():
+        return None
+    if path.resolve() != path or (folder / "evidence").is_symlink():
+        raise RuntimeError("Unsafe Claude delivery path")
+    try:
+        delivery = json.loads(path.read_text())
+        answer, usage = delivery["answer"], delivery["usage"]
+    except (KeyError, ValueError, TypeError):
+        raise RuntimeError("Invalid Claude delivery receipt") from None
+    if not valid_usage(usage, model) or not isinstance(answer, str) or not answer.strip():
         raise RuntimeError("Invalid Claude delivery receipt")
     publish(folder / "experiment.usage.json", json.dumps(usage, indent=2))
     publish(folder / "evidence/findings.md", answer)

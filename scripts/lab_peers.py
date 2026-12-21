@@ -14,6 +14,16 @@ RESEARCH_MODELS = ("claude-fable-5-2", "claude-opus-5-5")
 MAX_USED_PERCENT = 75
 
 
+def valid_token_counts(counts):
+    return (
+        isinstance(counts, dict)
+        and type(counts.get("input_tokens")) is int
+        and counts["input_tokens"] >= 0
+        and type(counts.get("output_tokens")) is int
+        and counts["output_tokens"] > 0
+    )
+
+
 def preserve_final(stream, save):
     """Only keep the provider's public final text. Never store intermediate events."""
     if not save or not stream:
@@ -241,11 +251,15 @@ def _review(
     )
 
     result = {}
+    saw_assistant = initialized = False
+    last_stop = None
     if research_model:
         usage.update(info, effort=effort, **failure_receipt(raw))
     for line in raw.splitlines():
         event = json.loads(line)
         kind = event.get("type")
+        if not isinstance(kind, str):
+            raise RuntimeError("Malformed Claude event")
         if kind == "rate_limit_event":
             limit = event.get("rate_limit_info", {})
             for key in ("status", "isUsingOverage", "utilization", "rateLimitType", "overageStatus", "resetsAt"):
@@ -258,14 +272,36 @@ def _review(
                     raise RuntimeError("Claude usage could not be verified")
             elif limit.get("overageStatus") != "rejected":
                 raise RuntimeError("Claude overage protection unverified")
-        if kind in ("tool_use", "tool_call", "tool_result", "error"):
+        if (
+            "tool" in kind
+            or kind == "error"
+            or event.get("error")
+            or event.get("tools")
+            or event.get("parent_tool_use_id")
+            or event.get("errors")
+            or event.get("is_error")
+        ):
             raise RuntimeError(f"{provider} tool request or error")
-        if kind == "assistant":
+        if research_model and kind == "system" and event.get("subtype") == "init":
+            if initialized or event.get("tools") != []:
+                raise RuntimeError("Unverified Claude tool configuration")
+            initialized = True
+        if kind in ("assistant", "user"):
             message = event.get("message", {})
+            if message.get("error") or message.get("is_error"):
+                raise RuntimeError("Claude message error")
+            content = message.get("content")
+            if (
+                message.get("stop_reason") == "tool_use"
+                or not isinstance(content, list)
+                or any(block.get("type") not in ("text", "thinking", "redacted_thinking", "image") for block in content)
+            ):
+                raise RuntimeError("Unexpected Claude tool call")
+        if kind == "assistant":
             if message.get("model") != model:
                 raise RuntimeError("Claude model mismatch")
-            if any(block.get("type") == "tool_use" for block in message.get("content", [])):
-                raise RuntimeError("Unexpected Claude tool call")
+            saw_assistant = True
+            last_stop = message.get("stop_reason")
         if kind == "result":
             if result:
                 raise RuntimeError("Duplicate Claude response")
@@ -275,9 +311,9 @@ def _review(
     if not success or result.get("is_error") or not isinstance(reply, str) or not reply.strip():
         raise RuntimeError(f"{provider} did not complete review")
     turns = result.get("num_turns")
-    denied = result.get("permission_denials", [])
+    denied = result.get("permission_denials", None if research_model else [])
     billing = result.get("modelUsage")
-    matches = isinstance(billing, dict) and set(billing) == {model}
+    matches = isinstance(billing, dict) and set(billing) == {model} and isinstance(billing[model], dict)
     if research_model:
         usage.update(
             num_turns=turns if type(turns) is int else None,
@@ -289,13 +325,32 @@ def _review(
         raise RuntimeError("Missing Claude no-overage confirmation")
     if guarded and not matches:
         raise RuntimeError("Claude billing model mismatch")
-    if type(turns) is not int or turns != 1:
+    if type(turns) is not int or turns < 1 or (not research_model and turns != 1):
         raise RuntimeError("Unexpected Claude turn count")
     if not isinstance(denied, list) or denied:
         raise RuntimeError("Claude permission denial or malformed permission receipt")
-    info.update({k: v for k, v in result.get("usage", {}).items() if k.endswith("_tokens") and type(v) is int})
+    counts = result.get("usage", {})
     if research_model:
-        info.update(effort=effort, tools={}, num_turns=1)
+        if not initialized or not saw_assistant or not valid_token_counts(counts):
+            raise RuntimeError("Missing Claude initialization, response or token receipt")
+        if (
+            last_stop not in (None, "end_turn")
+            or result.get("stop_reason") not in (None, "end_turn")
+            or result.get("is_error") is not False
+        ):
+            raise RuntimeError("Incomplete Claude response")
+        # The CLI can report multiple turns for one successful tool-free invocation.
+        info.update(
+            effort=effort,
+            tools={},
+            requested_turns=1,
+            num_turns=turns,
+            subtype=result["subtype"],
+            is_error=result["is_error"],
+            stop_reason=result.get("stop_reason") or last_stop,
+        )
+    else:
+        info.update({k: v for k, v in counts.items() if k.endswith("_tokens") and type(v) is int})
     usage.update(info)
     print(json.dumps(info), file=sys.stderr)
     return reply if research_model else reply.strip()
