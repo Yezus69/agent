@@ -1,9 +1,5 @@
-"""Ongoing blank-file research. One field lease and separate evidence for each investigation."""
+"""Shared campaign paths, worker instructions and read-only dashboard views."""
 
-import fcntl
-import shutil
-import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -21,33 +17,6 @@ ROLES = {
     "audit": ("Independent skill test", "Does removing the learned skill prevent the same later outcome?"),
 }
 PURPOSE = "Discover and reuse a skill to earn the first star from a blank save, then retain it and learn the next one."
-INITIAL = {
-    "field": """You integrate and run the one player. The control-tuning line is CLOSED. Keep the audited
-Round 1 observer, action-effect memory and motor backbone fixed as the execution layer. Preserve the entire
-manual and exact request. Implement a higher-level learning loop that infers what is missing, identifies
-action-caused changes, learns reusable closed-loop options from its own attempts, and records what each
-enables. Initiate, verify, terminate or abandon chosen options from current evidence. Learn from failures.
-No handpicked goal sequence. Do not change controller gains, button logic, vetoes or action frequencies.
-No fixed bonuses for particular contexts, even discovered ones. Renumbering visual memories must preserve
-which observation the learner chooses. In couch/brain, discovery.py can propose candidate changes across
-interruptions and transition_inquiry.py can rank experiments. Neither establishes control of the outcome.
-Run real SM64 from blank saves. First milestone is reproducible access to a new part of the world,
-then the requested persistent award. Keep discovery and later use separate. Compare fresh attempts against
-the same player with the new skill withheld. Give a video and a record linking training event, skill model,
-later self-selected use, observed result and what it enabled. No credit for movement, active time or novelty.
-If access fails, localize the earliest unmet precondition and collect the needed evidence autonomously.""",
-    "motor": """Train a reusable goal-conditioned option policy above the fixed primitive interface. Learn
-preconditions, behavior and termination from the player's own attempts. Test whether invoking the same
-learned skill produces an intended effect across different observations, including failures. No changes to
-low-level control or gain sweeps. Give the field worker executable options, not sequence retrieval.""",
-    "world": """Learn a task-conditioned representation of available resources, preconditions and changes
-that survive viewpoint changes. Keep the request separate from observations. Test if a newly acquired
-capability unlocks a second opportunity from a previously unseen approach. No controller tuning.""",
-    "audit": """Independently verify discovery, voluntary reuse and what it enabled, with matched ablations,
-entire unseen approach groups and all-start denominators. Reject camera changes, resets, repeated control
-tapes and life losses as achievements. Check game outcomes on actual video, including access to a new area,
-a persistent distinct star and ordinary reboot. Do not repeat the Round 4 loss study.""",
-}
 COMMON = """Work on a single general embodied learner. In a new house the family request for French omelettes
 persists while the robot learns what is available, how each tool works and whether a different plan is needed.
 The same code must handle delayed consequences, partial observation and changing opponents in harder games.
@@ -80,7 +49,8 @@ with [::4,::4] and log every issued pad. Use only scripts.prepare_effects.PRACTI
 No exams. Stop on any integrity failure. Save resumable neural weights, optimizer and lineage. Stay under
 38 GB new evidence per round. Use short commands with separate batches. Never rerun interrupted starts.
 Publish representative gameplay as evidence/showcase.mp4 with accurate captions and speed. Report candidates
-promptly. Check $STAR_LAB/STOP between batches."""
+promptly. Include sourceBatch relative to the field evidence directory in any candidate status.json.
+Check $STAR_LAB/STOP between batches."""
 OFFLINE = """Offline implementation and analysis only. CPU, up to 8 low-priority threads, 10 GiB RAM, 3 GB
 new artifacts in this round. No game, benchmark or GPU. Stream data and work on the available evidence."""
 
@@ -101,81 +71,10 @@ def stopped():
     return (BASE / "STOP").exists() or (cycle.LAB / "PAUSE").exists()
 
 
-def worker(r, role):
-    if role not in ROLES or r < 1 or stopped():
-        raise RuntimeError("worker unavailable")
-    d = folder(r, role)
-    with (BASE / "meter.lock").open("a") as meter:
-        fcntl.flock(meter, fcntl.LOCK_EX)
-        available = min(neon.quota().values())
-    if available < 0.25 or shutil.disk_usage(ROOT).free < 150 * 10**9:
-        raise RuntimeError("resource reserve")
-    with (cycle.LAB / "lease").open() as lease:
-        if role == "field":
-            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if not cycle.ensure_quiet():
-                raise RuntimeError("another experiment is active")
-        neon.run(d, (d / "assignment.md").read_text(), work(role), ROOT, 7200)
-
-
-def launch(r, role, question):
-    if stopped() or role not in ROLES:
-        raise RuntimeError("dispatch unavailable")
-    d = folder(r, role)
-    d.mkdir(parents=True)
-    (d / "evidence").mkdir()
-    if r > 1:
-        (d / "question.md").write_text(question)
-    instructions = LIVE if role == "field" else OFFLINE
-    prompt = "\n\n".join(
-        [
-            COMMON,
-            f"Round {r:04} · {role}. {PURPOSE}",
-            INITIAL[role],
-            instructions,
-            dash.read(BASE / "continuity.md"),
-            "Round direction: " + dash.read(d.parent / "decision.md", 2600),
-            question,
-        ]
-    )
-    (d / "assignment.md").write_text(prompt)
-    start(r, role)
-
-
-def start(r, role):
-    d = folder(r, role)
-    if stopped() or role not in ROLES or (d / "experiment.jsonl").exists():
-        raise RuntimeError("cannot repeat a started worker")
-    subprocess.run(
-        [
-            "systemd-run",
-            "--quiet",
-            "--user",
-            "--collect",
-            "--unit=" + unit(r, role),
-            "--working-directory=" + str(ROOT),
-            "--property=Nice=" + ("2" if role == "field" else "12"),
-            "--property=MemoryMax=" + ("65G" if role == "field" else "10G"),
-            "--property=StandardOutput=file:" + str(d / "log"),
-            "--property=StandardError=inherit",
-            "/usr/bin/python3",
-            "-B",
-            str(Path(__file__).resolve()),
-            "worker",
-            str(r),
-            role,
-        ],
-        check=True,
-        timeout=30,
-    )
-
-
 def active(name):
-    return dash.external(["systemctl", "--user", "show", "-p", "ActiveState", "--value", name]) in (
-        "active",
-        "activating",
-        "reloading",
-    )
+    """Only a confirmed terminal unit state permits launching or retrying a job."""
+    state = dash.external(["systemctl", "--user", "show", "-p", "ActiveState", "--value", name])
+    return state not in ("inactive", "failed")
 
 
 def rounds():
@@ -184,7 +83,7 @@ def rounds():
     )
 
 
-def member(r, role):
+def member(r, role, *, archived=False):
     d = folder(r, role)
     if d.resolve() != d or not d.is_dir():
         return None
@@ -195,7 +94,7 @@ def member(r, role):
     result = dash.read(d / "experiment.md", 4500)
     usage = dash.data(d / "experiment.usage.json")
     finished = bool(result and usage.get("model") == neon.MODEL and usage.get("provider") == "google")
-    status = "finished" if finished else "running" if active(unit(r, role)) else "check needed"
+    status = "finished" if finished else "running" if not archived and active(unit(r, role)) else "check needed"
 
     def note(file, size):
         return dash.public(dash.read(evidence / file, size)) if not evidence.is_symlink() else ""
@@ -259,13 +158,21 @@ def snapshot():
     from star_evidence import counts
 
     metrics = counts(BASE)
-    teams = [row for r in ids[-6:] for k in ROLES if (row := member(r, k))]
+    teams = []
     r = ids[-1]
-    live = [x for x in teams if x["status"] == "running"]
-    failed = any(t["status"] == "check needed" and t["round"] == r for t in teams)
+    for number in ids[-6:]:
+        jobs = dash.data(folder(number, "field").parent / "competition.json")
+        if jobs:
+            import star_competition
+
+            teams.extend(star_competition.status_rows(number, jobs))
+        else:
+            teams.extend(row for k in ROLES if (row := member(number, k, archived=number != r)))
+    live = any(t["status"] == "running" and t["round"] == r for t in teams)
+    failed = any(t["status"] in ("check needed", "blocked") and t["round"] == r for t in teams)
     state = dash.data(BASE / "watch.json")
     pause = stopped() or state.get("pause")
-    attention = failed or (not live and bool(metrics["issues"])) or state.get("error")
+    attention = (not live and (failed or bool(metrics["issues"]))) or state.get("error")
     status = (
         "finished"
         if metrics["finished"]
@@ -305,14 +212,12 @@ def snapshot():
         updated=max([dash.stamp(BASE / "plan.md"), *[t["last"] for t in teams]]),
         next=next_at,
         round=r,
-        phase=titles[status],
+        topology="competition" if jobs else "legacy",
+        phase="Competing architectures" if jobs and status == "running" else titles[status],
         teams=teams,
         reviews=timeline(),
         clips=files,
-        **{key: metrics[key] for key in ("starts", "ticks", "hours", "verifiedStars", "candidateStars")},
+        candidateStars=metrics.get("pendingStars", metrics["candidateStars"]),
+        historicalCandidateStars=metrics["candidateStars"],
+        **{key: metrics[key] for key in ("starts", "ticks", "hours", "verifiedStars")},
     )
-
-
-if __name__ == "__main__":
-    if sys.argv[1:2] == ["worker"]:
-        worker(int(sys.argv[2]), sys.argv[3])
