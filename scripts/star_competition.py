@@ -113,6 +113,7 @@ def prompt(r, name, jobs, repeat=False):
             else:
                 pieces.append(f"{key} supplied no verified result. Treat it as unknown.")
         if kind in {"selection", "integrate"}:
+            pieces.append(program.excerpt(d / "lead/reasoning.md", 4000))
             pieces.append(
                 "Separate individual results from gains due to collaboration. Before a live comparison, "
                 "identify the strongest eligible standalone approach and the peer change under test. "

@@ -51,30 +51,39 @@ class ActionFeedback:
 class EffectActor:
     """Run a held-action model with per-body objectives, retaining its trained prediction horizon."""
 
-    def __init__(self, navigator, horizon, goals, available):
+    def __init__(self, navigator, horizon, goals, available, *, scenes=None):
         if horizon < 1:
             raise ValueError("positive prediction horizon required")
         self.nav, self.horizon = navigator, horizon
         self.goals, self.available = goals, available
+        self.scenes = scenes
 
     def reset(self, n):
         self.nav.reset(n)
+        if self.scenes is not None:
+            self.scenes.reset(n)
         self.feedback = ActionFeedback(n)
         self.last = None
         self.sent = None
 
-    def step(self, frames, issued):
+    def step(self, frames, issued, *, images=None):
         """A caller combining policies supplies the last pad actually sent, including overrides."""
         valid = np.asarray(self.available(self.last, frames), dtype=bool)
         if valid.shape != (len(self.feedback.pending),) or len(frames) != len(valid):
             raise ValueError("expected one validity flag per body")
         if issued is not None and len(issued) != len(frames):
             raise ValueError("expected one previous command per body")
+        events = []
+        if self.scenes is not None:
+            self.scenes.poll(self.nav.observe_frames)
         for i, frame in enumerate(frames):
             event = self.feedback.observe(i, None if issued is None else issued[i], valid[i])
-            if event is not None:
+            events.append(event)
+            if event is not None and self.scenes is None:
                 aid, goal = event.payload
                 self.nav.observe_frames(event.before, aid, frame, body=i, goal_for_avoid=goal)
+        if self.scenes is not None:
+            self.scenes.submit(frames, issued, valid, events, images=images)
 
         goals = self.goals(frames)
         if len(goals) != len(frames):
@@ -98,5 +107,5 @@ class EffectActor:
     def act(self, rgb):
         """Standalone collector path. For mixed policies call step with final issued controls."""
         frames = self.nav._to_60x80(rgb)
-        self.sent = self.step(frames, self.sent)
+        self.sent = self.step(frames, self.sent, images=rgb)
         return self.sent.copy()

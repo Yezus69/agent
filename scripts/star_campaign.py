@@ -26,8 +26,9 @@ saved results before starting.
 Build algorithms only. Never play, supply a walkthrough, prescribe destinations or choose inputs. No route
 or pad tapes, hand-coded controller fallback, per-game rules, screen thresholds, clock or row shortcuts.
 Pixels, issued actions and a manual-style goal only. No placement, restores, old saves, demonstrations,
-telemetry or post-outcome leakage. Learn from verified self-play. Use local general priors offline. No paid
-model in the player. Control must run independently at >=10Hz. Practice is diagnostic. Competence requires
+telemetry or post-outcome leakage. Learn from verified self-play. Use general pretrained priors. A local
+VLM can reason during play asynchronously. Never wait for its output or turn stale advice into commands.
+No paid model in the player. Control must run independently at >=10Hz. Practice is diagnostic. Competence requires
 newly reserved frozen real-time comparisons, retention and latency.
 
 Allowed training lineage: $SELF_PLAY/brain.pt, goals.json and probe0..2 with verification.json, inputs.npy
