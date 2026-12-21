@@ -115,3 +115,22 @@ allocated separate capacity to the approach and the destination. Across 6,001 tr
 the graph had zero incoming transitions from other contexts to either. The learner needs a way to
 test a possible link while keeping resets and interruptions out of motor training. No larger repeat
 of the failed comparison was recommended.
+
+## Follow-up with explicit visual memory
+
+In the [13-pair exploratory test](../runs/lab/stars/blank01/round-0005/lead/Star%20campaign%20-%2005e%20-%20memory%20test%20-%2013%20practice%20pairs%20at%2010x.mp4),
+the field player assigned two discovered contexts fixed bonuses above the other contexts.
+That compromises the test of autonomous goal selection. The result is excluded from promotion.
+The enabled player reached play on 11/13 starts and the disabled player on 12/13. Both entered
+only on practice seed 25359, a training seed, after a death. Neither entered a course or earned a star.
+
+[Compare both entries with player inputs at 1×](../runs/lab/stars/blank01/round-0005/lead/Star%20campaign%20-%2005f%20-%20same%20seed%20and%20both%20players%20at%201x.mp4).
+During the approach, the option targeting the new scene ran from tick 5468 until 5472. It stopped
+on a perceived mode change and the base player continued. Entry happened several seconds later.
+The offline memory also fired on one separate exterior frame in the control arm.
+
+Future studies must show that reordering stored contexts preserves the choice of destination.
+The separate experimental selector in `couch/brain/transition_inquiry.py` ranks observed
+hypotheses by the estimated chance of reaching the precursor, what the outcome could enable
+under the request and expected information gain. Unit tests cover reordering, missing support and
+failure feedback. This selector was absent from the trials above.

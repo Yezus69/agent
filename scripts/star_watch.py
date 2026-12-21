@@ -31,6 +31,7 @@ Do not authorize controller tuning, vetoes, hazard metrics, menu improvements or
 Keep the existing execution layer fixed. Require a learned, reusable closed-loop skill discovered in self-play,
 a separate invocation in pursuit of the actual manual objective, an observable effect and a later opportunity.
 No scripted goals or game solutions. Demand ablations with the skill withheld and a changed initial situation.
+Reject fixed priority bonuses for chosen memory slots. Require invariance to renumbering those slots.
 If it fails, name the first unsupported link between the request, perception, chosen skill, observed effect
 and next opportunity. Carry forward the player's evidence and test a correction to that link before scaling.
 One field worker owns the shared player, code and game. It must integrate the best tested contribution, carry

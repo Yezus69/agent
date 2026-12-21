@@ -28,6 +28,9 @@ manual and exact request. Implement a higher-level learning loop that infers wha
 action-caused changes, learns reusable closed-loop options from its own attempts, and records what each
 enables. Initiate, verify, terminate or abandon chosen options from current evidence. Learn from failures.
 No handpicked goal sequence. Do not change controller gains, button logic, vetoes or action frequencies.
+No fixed bonuses for particular contexts, even discovered ones. Renumbering visual memories must preserve
+which observation the learner chooses. In couch/brain, discovery.py can propose candidate changes across
+interruptions and transition_inquiry.py can rank experiments. Neither establishes control of the outcome.
 Run real SM64 from blank saves. First milestone is reproducible access to a new part of the world,
 then the requested persistent award. Keep discovery and later use separate. Compare fresh attempts against
 the same player with the new skill withheld. Give a video and a record linking training event, skill model,
