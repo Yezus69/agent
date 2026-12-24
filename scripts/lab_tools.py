@@ -286,17 +286,60 @@ def record_paths(work):
     return files
 
 
+def director_scope(repo, work, out, mode):
+    root = repo / "runs/lab/director"
+    if not re.fullmatch(r"[\w.-]+/round-\d+/(plan|review|experiment|audit)/evidence", str(out.relative_to(root))):
+        raise ValueError("invalid director step")
+    current = out.parents[1]
+    if (
+        work != current / "work"
+        or work.resolve() != work
+        or out.resolve() != out
+        or mode not in ("read", "write")
+        or (mode == "write" and out.parent.name != "experiment")
+    ):
+        raise ValueError("invalid director workspace or mode")
+    card, paths = None, []
+    if mode == "write":
+        grant = current / "contract.json"
+        if grant.is_symlink() or not grant.is_file():
+            raise ValueError("missing director contract")
+        contract = json.loads(grant.read_text())
+        resource, card = contract["resource"], contract["card"]
+        if resource == "cpu":
+            if card is not None:
+                raise ValueError("unexpected GPU for CPU task")
+        elif resource not in ("gpu", "game") or type(card) is not int or card not in range(3):
+            raise ValueError("invalid director resource grant")
+        if resource == "game":
+            for name, access in (("sm64.us.strict", 5), ("manifest.json", 4)):
+                file = repo / "binaries" / name
+                if not file.is_file() or file.resolve() != file:
+                    raise ValueError("missing strict game binary or manifest")
+                paths.append((file, access))
+    for folder in current.parent.glob("round-*"):
+        if not re.fullmatch(r"round-\d+", folder.name):
+            continue
+        if folder != current and int(folder.name[6:]) >= int(current.name[6:]):
+            continue
+        for path in (folder / "work", folder / "experiment/evidence"):
+            if path not in (work, out) and path.is_dir() and path.resolve() == path:
+                paths.append((path, 13))
+    return card, paths
+
+
 def policy(repo, work, out, mode, temp):
+    directed = out.is_relative_to(repo / "runs/lab/director")
     if (
         not out.is_relative_to(repo / "runs")
         or out == repo / "runs"
         or repo.is_relative_to(work)
-        or work.is_relative_to(repo)
+        or (work.is_relative_to(repo) and not directed)
         or not out.is_dir()
     ):
         raise ValueError("unsafe directories")
+    card, paths = director_scope(repo, work, out, mode) if directed else (None, [])
     os.chdir(work)
-    paths = []
     for name in (
         "/usr /etc/ld.so.cache /etc/alternatives /etc/passwd /etc/group /etc/fonts /etc/glvnd /etc/OpenCL "
         "/etc/localtime /etc/os-release /sys /proc/cpuinfo /proc/meminfo /proc/driver/nvidia /proc/stat "
@@ -305,15 +348,20 @@ def policy(repo, work, out, mode, temp):
         paths.append((name, 13 if Path(name).is_dir() else 4))
     for name in ("null", "zero", "random", "urandom"):
         paths.append((f"/dev/{name}", 6))
-    for dev in [*Path("/dev").glob("nvidia*"), *Path("/dev/dri").glob("*")]:
+    devices = []
+    if not directed:
+        devices = [*Path("/dev").glob("nvidia*"), *Path("/dev/dri").glob("*")]
+    elif card is not None:
+        devices = [Path("/dev") / name for name in (f"nvidia{card}", "nvidiactl", "nvidia-modeset", "nvidia-uvm")]
+    for dev in devices:
         if dev.is_char_device():
             paths.append((dev, 32774))
-    sources = [repo / "runs"]
     stars = repo / "runs/lab/stars/blank01"
-    if out.is_relative_to(stars):
+    source = stars if out.is_relative_to(stars) else repo / "runs"
+    sources = [] if directed else [source, repo / ".git", repo / "binaries"]
+    if directed or out.is_relative_to(stars):
         # Keep assisted gameplay, evaluation histories and saved files outside the learner.
         clean = repo / "runs/lab/independent/20261220"
-        sources = [stars]
         for i in range(3):
             probe = clean / f"probe{i}"
             paths.extend(
@@ -328,10 +376,13 @@ def policy(repo, work, out, mode, temp):
                     "verification.json",
                     "overview.jpg",
                 )
-                if (probe / name).is_file()
+                if (probe / name).is_file() and (not directed or (probe / name).resolve() == probe / name)
             )
-        paths.extend((clean / name, 4) for name in ("brain.pt", "goals.json", "protocol.md"))
-    for path in (GPU, HUB, repo / ".git", *sources, repo / "binaries", work, out):
+        for name in ("brain.pt", "goals.json", "protocol.md"):
+            path = clean / name
+            if not directed or (path.is_file() and path.resolve() == path):
+                paths.append((path, 4))
+    for path in (GPU, HUB, *sources, work, out):
         paths.append((path, 13))
     for path in [work, out, temp] if mode == "write" else [temp]:
         paths.append((path, 0x77BF))  # regular files, directories, pipes, links and sockets
@@ -340,14 +391,14 @@ def policy(repo, work, out, mode, temp):
     # multiprocessing.heap otherwise writes to the host-wide /dev/shm even with TMPDIR set.
     (Path(temp) / "sitecustomize.py").write_text("import multiprocessing.heap as h\nh.Arena._dir_candidates = []\n")
     nitrogen = repo / "extern/NitroGen"
-    if (nitrogen / "nitrogen").is_dir():
+    if not directed and (nitrogen / "nitrogen").is_dir():
         paths.append((nitrogen, 8))
         paths.append((nitrogen / "nitrogen", 13))
     env = dict(
         PATH=f"{GPU}/bin:/usr/bin:/bin",
         HOME=temp,
         TMPDIR=temp,
-        PYTHONPATH=f"{temp}:{nitrogen}",
+        PYTHONPATH=f"{temp}:{work}" if directed else f"{temp}:{nitrogen}",
         LAB_ROOT=repo,
         LAB_OUT=out,
         LANG="C.UTF-8",
@@ -358,7 +409,11 @@ def policy(repo, work, out, mode, temp):
         GIT_OPTIONAL_LOCKS="0",
         GIT_TERMINAL_PROMPT="0",
     )
-    if out.is_relative_to(stars):
+    if directed:
+        env.update(
+            SELF_PLAY=clean, DIRECTOR_ROUND=out.parents[1], CUDA_VISIBLE_DEVICES="" if card is None else str(card)
+        )
+    elif out.is_relative_to(stars):
         env.update(STAR_LAB=stars, SELF_PLAY=clean)
         parts = out.relative_to(stars).parts
         if len(parts) >= 3 and (stars / parts[0] / "competition.json").is_file():

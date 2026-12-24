@@ -16,6 +16,8 @@ something goes wrong. The game lets us investigate parts of that problem cheaply
    Inspect actual play alongside the reported measurements.
 4. See [research teams](docs/RESEARCH_TEAMS.md) for the current organization. The [research history](docs/STATE.md)
    includes retired architectures and earlier protocols.
+5. The [research director](docs/RESEARCH_DIRECTOR.md) can select, fund, run and audit successive investigations
+   from a standing goal and a finite allocation.
 
 ## Earlier experiments
 

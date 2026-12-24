@@ -81,7 +81,7 @@ def reserve(screen):
     text = re.sub(r"\x1b\[[?\d;:]*[a-zA-Z]", "", screen)
     rates = {}
     for period, label in (("week", r"week \(all models\)"), ("session", "session")):
-        header = rf"Current {label}\s+"
+        header = rf"Current {label}(?:[ \t]+·[ \t]+Up to \d+x)?\s+"
         if period == "session" and not re.search(header, text, re.I):
             continue
         matches = re.findall(header + r"(\d+)% used\s+Resets", text, re.I)

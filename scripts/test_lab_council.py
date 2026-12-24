@@ -97,9 +97,11 @@ def test_claude_reserve():
 
     view = "Usage tab\nCurrent week (all models)\n34% used\nResets Friday\nUsage credits\nUnlimited"
     assert reserve(view) == {"week": 34}
+    assert reserve(view.replace("(all models)", "(all models) · Up to 2x")) == {"week": 34}
     for bad in [
         "",
         view.replace("34", "75"),
+        view.replace("(all models)", "(all models) · Up to 2x").replace("34", "75"),
         view.replace("Resets", "error"),
         view + "\nCurrent session\n95% used\nResets soon",
         view + "\nNow using credits",

@@ -25,6 +25,7 @@ def test_three_provider_handoff(tmp_path, monkeypatch, capsys):
     team.lives, team.going, team.partner, team.jobs = [], {}, {}, {}
     team.brain, team.judge = "base", SimpleNamespace(KINDS=["test"], UNIT="commands")
     Path(team.open).mkdir()
+    (tmp_path / "private").mkdir()
     for who in team.seats:
         (tmp_path / "inbox" / who).mkdir(parents=True)
         (tmp_path / "rooms" / f"r1-{who}" / "in").mkdir(parents=True)
