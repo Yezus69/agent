@@ -10,10 +10,12 @@ There is no brain yet that is worth mending, and the owner has ruled out small f
 cd /home/yezus/agent && swarm ask swarm/QUESTION.md --as designs --minutes 45
 swarm ask swarm/ATTACK.md --of designs --as attacks --minutes 30
 swarm crew swarm/WORLDS.md --as worlds --minutes 120 --cards 0,1,2
-swarm crew A.md --as a --team claude:1,codex:1,gemini:1 --cards 0 --minutes 240 --read runs/lab/swarm/worlds/work/out   # and b on card 1, c on card 2, at the same time
+swarm crew A.md --as a --cards 0 --minutes 240 --read runs/lab/swarm/worlds/work/out   # at the same time B.md --as b --cards 1 and C.md --as c --cards 2
 ```
 
-`ask`: everybody answers alone, swarm/CANDIDATE.md is locked away; with `--of`, every design goes without its author's name to two opponents from other houses. `crew`: a mixed team builds and trains one thing of its own for hours in one common folder (`runs/lab/swarm/NAME/work`; what is handed in lies in `out/`). Heads live 45 minutes and hand over in writing; jobs run outside of them in a locked room, up to the memory and the card the team has, and go on when a head ends. `swarm status NAME`, `swarm stop NAME`. The same NAME goes on where it stopped.
+A.md, B.md and C.md are written by the session that leads: the design with what survived the attack, the test that kills it, how much practice each gets (the same for all, copies counted), what the owner has ruled out, and that `out/` holds both brains, the one after few worlds and the one after many, ready for the judge. The session draws the numbers of the judge's worlds itself, after the training has ended, and runs the judge itself.
+
+`ask`: everybody answers alone, swarm/CANDIDATE.md is locked away; with `--of`, every design goes without its author's name to two opponents from other houses, and that last guess with them as one more. `crew`: a mixed team builds and trains one thing of its own for hours in one common folder (`runs/lab/swarm/NAME/work`; what is handed in lies in `out/`). Heads live 45 minutes and hand over in writing; jobs run outside of them in a locked room, up to the memory and the card the team has, and go on when a head ends. `swarm status NAME`, `swarm stop NAME`. The same NAME goes on where it stopped.
 
 `swarm build`, below, comes back when there is **one new brain** to be made better: put it into a folder of its own under `swarm/problems/`.
 
@@ -50,6 +52,7 @@ Nine agents, three of each house, build **one** brain (`swarm/problems/play/brai
 
 - **The cards are the scarce thing, not the agents.** In 25 minutes nine agents handed in 40 different parts in 83 versions; the cards could play 13 runs in that time. Short rounds, long settling; few parts that were thought through instead of many versions.
 - **Only big steps can be seen.** Within an hour the cards find more than half of the parts that bring 12 points of 100, two in five of those that bring 8, a quarter of those that bring 5, one in ten of those that bring 3 (simulated). Little rules of thumb drown in chance. Of 64 steps played often enough 24 had never been made by any version: that is where a new ability is missing, and where a gain would be seen at once (the team is told when a step is made for the first time).
+- **A crew on something that has to be built works** (24 December, 18:41): nine agents, one page of task, eight minutes: a loop in which 144 games and a brain live together at 43,100 moments a second on one card, measured by one house and repeated by another to within 0.01%. On the way two of them found that the untrained brain never changed its pad, so that a sixth of the games stood still and the speed was flattered; they mended it before the last measurement. What the crew handed in lies in `swarm/live`.
 - The agents do work together: 228 messages in that time, 167 of them to an agent of another house; 48 readings; half of the parts use what another part knows.
 - **The first round (24 December) did not make the brain better.** Nine agents, 25 minutes, 40 parts, then 70 minutes of testing: one small part joined. On questions nobody had worked on: 33 of 81 steps with it, 34 of 81 without; Super Mario 64: into the castle 5 of 12 lives with it, 9 of 12 without, no level, no star; over all 108 lives with the part drawn on or off 22 of 41 against 40 of 67. That part stood at +8 points after 54 lives and at +4.5 after 215: a first impression is mostly luck.
 - **To point the test at Mario:** `units` and `pool` in swarm/problems/play/judge.py make up the lives of a run (now seven in homemade games and four in Mario); the exam "mario" there already plays Mario alone. The mark of a Mario life gives .2 for the bridge, .3 for the castle, .3 for a level and only .2 for a star: change it with the goal. Start under a new name (`--as mario`), so that lives counted on the homemade games do not mix in and the team begins with the brain of the first day. A part needs about 100 lives: keep the lives short or play many at once.
@@ -59,7 +62,7 @@ Nine agents, three of each house, build **one** brain (`swarm/problems/play/brai
 | You have | Use |
 | --- | --- |
 | the beginning of research: nobody knows yet what to build | `swarm ask QUESTION.md --as NAME --minutes 45`, then `swarm ask ATTACK.md --of NAME`. One page each, no card |
-| something big that has to be built or trained first, or rival designs side by side | `swarm crew TASK.md --as NAME --team claude:1,codex:1,gemini:1 --cards 0 --minutes 240`: one team, one folder, one card |
+| something big that has to be built or trained first, or rival designs side by side | `swarm crew TASK.md --as NAME --cards 0 --minutes 240`: one team (one agent of each house), one folder, one card |
 | a claim, a design, a long run about to start | `swarm check CLAIM.md --read PATH...`: three houses try to break it from the raw records, one reproduces what the other finds; 15 to 25 minutes, no card. It has found real faults every single time |
 | a plan for more than half an hour | `swarm advise PLAN.md --facts swarm/FACTS.md --read PATH...`: Astra writes its own plan from the owner's words first, then says what is wrong with yours |
 | an idea somebody calls new | `swarm new IDEA.md`: three houses look for the work that already did it. Of our first three ideas most had been done |

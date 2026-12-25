@@ -36,7 +36,7 @@ A brain that gets more intelligent the more it lives: every new game costs it le
 - {work} is your common folder. Only what lies there counts, and what is to be handed in lies in {work}/out, with a README.md of at most one page: what it does, what was measured, how to run it, what does not work. It is a git repository: commit what works. One file has one owner at a time; whoever takes one says so.
 - page.md there: what holds now: what is being built, who does what, what was measured, what failed, what comes next. At most one page. {lead} keeps it.
 - In your room {room} (where you start) lie four commands. ./say WHO "text": a line on the board, WHO is a colleague or all; everybody can read it, whoever it is addressed to is woken by it. Say what you take, what you found, what you need, what is wrong in the others' work. No politeness, no reports without content. ./board: what is new there, which jobs run, how late it is.
-- ./run [--memory 12] [--minutes 20] [--cards 1] [--wait] NAME COMMAND: everything that uses a graphics card, plays a game or takes longer than a minute. It runs in the common folder, outside of you, and goes on when you stop. --memory is in GB, --cards 0 is a job without a card. Output: jobs/NAME.log. With --wait you get its end as soon as it is over (after eight minutes at the latest what is there by then); without it you go on, and are woken when it is over. ./halt NAME ends it. All jobs of the team together have {memory} GB of memory, {threads} processor threads and {cards}; what does not fit waits in line. CUDA shows a job only its own card, as number 0; games that draw want the real number: it stands in $CARD.
+- ./run [--memory 12] [--minutes 20] [--cards 1] [--wait] NAME COMMAND: everything that uses a graphics card, plays a game or takes longer than a minute. It runs in the common folder, outside of you, and goes on when you stop. --memory is in GB; --minutes is when it is stopped, so give a training what it needs and let it save on the way; --cards 0 is a job without a card. Output: jobs/NAME.log. With --wait you get its end as soon as it is over (after eight minutes at the latest what is there by then); without it you go on, and are woken when it is over. ./halt NAME ends it. All jobs of the team together have {memory} GB of memory, {threads} processor threads and {cards}; what does not fit waits in line. CUDA shows a job only its own card, as number 0; games that draw want the real number: it stands in $CARD.
 - You live for {shift:.0f} minutes at the most. Then a fresh head takes your place, which knows only this page, page.md, the board and the files: write down what it has to know. When there is nothing for you to do until a job is over or somebody has answered, just end: you are woken.
 - The first thing you do: ./board, then one line to all about what you take that nobody has taken. Read afterwards what you need for that; who reads first and speaks late finds everything taken.
 - What matters is read by somebody from another house, who tries to break it, before it is believed.
@@ -101,7 +101,8 @@ class Jobs:
 
     def close(self):
         [j["p"].terminate() for j in self.on.values()]
-        for j in self.on.values():
+        for name, j in self.on.items():
+            open(f"{self.work}/jobs/{name}.done", "w").write("ended with the team\n")
             try:
                 j["p"].wait(20)
             except subprocess.TimeoutExpired:
@@ -197,7 +198,7 @@ def look(home):
         by[h["who"]] = [a + b for a, b in zip(by[h["who"]], (1, h["minutes"], h["wrote"]))]
     out = [f"{home}: the team ends (or ended) at {open(work + '/.end').read()}, now {time.strftime('%H:%M')}"]
     out += [f"{s}: {n} heads, {m:.0f} minutes, {w:,} tokens written" for s, (n, m, w) in sorted(by.items())]
-    out += [f"{h['who']} ended badly: {h['bad'][:200]}" for h in heads[-6:] if h["bad"]]
+    out += [f"{h['who']} ended badly: {h['bad'][:200]}" for h in heads[-6:] if h["bad"] and not h["cut"]]
     out += [f"job {os.path.basename(f)[:-3]} runs" for f in glob.glob(work + "/jobs/*.on") if not os.path.exists(f[:-3] + ".done")]
     files = [f"out/{os.path.relpath(f, work + '/out')} ({os.path.getsize(f):,} bytes)" for f in glob.glob(work + "/out/**", recursive=True) if os.path.isfile(f)][:20]
     readme = open(work + "/out/README.md").read().strip() if os.path.exists(work + "/out/README.md") else "nothing written"

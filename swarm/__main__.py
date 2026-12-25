@@ -3,7 +3,7 @@ python -m swarm climb PROBLEM [--rounds 3 --minutes 25 --seconds 75 --cards 0,1,
 python -m swarm check CLAIM.md --read PATH...   three houses try to break a claim from the raw records; what one finds another must reproduce
 python -m swarm new IDEA.md                     is it new? three houses look for the work that already did it; what one finds another must read
 python -m swarm ask QUESTION.md [--minutes 30 --team claude:3,codex:3,gemini:3 --as NAME --read PATH...]   everybody answers alone, nobody sees another answer; --of NAME: the answers of that round go without their authors' names to two opponents each from other houses
-python -m swarm crew TASK.md --as NAME [--team claude:1,codex:1,gemini:1 --cards 0 --minutes 120 --read PATH...]   a mixed team builds and trains one thing of its own for hours, in one common folder, on its own cards
+python -m swarm crew TASK.md --as NAME --cards 0 [--minutes 120 --read PATH...]   a mixed team, one agent of each house for one card and all nine for three, builds and trains one thing of its own for hours, in one common folder, on its own cards
 python -m swarm advise PLAN.md --facts FACTS.md [--read PATH...]   Astra holds a plan against the owner's goal (swarm/GOAL.md); before anything that takes longer than half an hour
 python -m swarm status [NAME]    where it stands, in a few lines          python -m swarm stop [NAME]    everybody out at once, the record stays
 python -m swarm report [NAME]    what came of it                          python -m swarm meters         how much of each plan's week is used"""
@@ -36,9 +36,10 @@ if __name__ == "__main__":
     a.add_argument("what", choices=["build", "crew", "ask", "climb", "check", "new", "advise", "status", "stop", "report", "meters"])
     a.add_argument("name", nargs="?")
     a.add_argument("--rounds", type=int, default=3), a.add_argument("--minutes", type=float, default=25), a.add_argument("--seconds", type=int, default=75)
-    a.add_argument("--cards", default="0,1,2"), a.add_argument("--groups"), a.add_argument("--team", default="claude:3,codex:3,gemini:3"), a.add_argument("--settle", type=float, default=30), a.add_argument("--finals", type=int, default=3), a.add_argument("--as", dest="under"), a.add_argument("--floor", type=float, default=15)
+    a.add_argument("--cards", default="0,1,2"), a.add_argument("--groups"), a.add_argument("--team"), a.add_argument("--settle", type=float, default=30), a.add_argument("--finals", type=int, default=3), a.add_argument("--as", dest="under"), a.add_argument("--floor", type=float, default=15)
     a.add_argument("--read", nargs="*", default=[]), a.add_argument("--of"), a.add_argument("--facts"), a.add_argument("--about", choices=["brain", "harness"], default="brain")
     a = a.parse_args()
+    a.team = a.team or ("claude:1,codex:1,gemini:1" if a.what == "crew" and len(a.cards.split(",")) < 3 else "claude:3,codex:3,gemini:3")  # one of each house for one card, everybody for all three
     os.makedirs(RUNS, exist_ok=True)
     if a.what in ("check", "new"):
         home, text, minutes = f"{RUNS}/{a.under or time.strftime('%Y%m%d-%H%M-') + a.what}", open(a.name).read(), a.minutes if a.minutes != 25 else 12
@@ -61,7 +62,7 @@ if __name__ == "__main__":
         print(crews.look(home) if os.path.exists(home + "/work/board.md") else one_team.look(home) if os.path.exists(home + "/open/record.jsonl") else status(home))
     elif a.what == "report":
         home = folder(a.name)
-        print(one_team.report(home) if os.path.exists(home + "/open/record.jsonl") else report(home))
+        print(crews.look(home) if os.path.exists(home + "/work/board.md") else one_team.report(home) if os.path.exists(home + "/open/record.jsonl") else report(home))
     elif a.what == "stop":
         open(folder(a.name) + "/STOP", "w").close()
     elif a.what == "build":

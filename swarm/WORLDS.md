@@ -1,4 +1,4 @@
-Build what every design needs before it can be tried: **worlds in which there is something to find out, and a judge nobody can fool.** Take over what our games have (their Python side, the parts in games/kit) and change these instructions where the designs chosen need something else. In two hours it stands, or what stands is used.
+Build what every design needs before it can be tried: **worlds in which there is something to find out, and a judge nobody can fool.** Take over what our games have (their Python side, the parts in games/kit) and change these instructions where the designs chosen need something else. Two hours, not more. Rules for which the proof below fails are taken out; if none is left, that is the result, and nobody trains.
 
 **The worlds** (out/worlds)
 - 3D, the engine and the body of our own games. One world maker draws a world from a number: its rules and, from a second number, its layout. Thousands of sets of rules that really differ, not one game in other colours.
