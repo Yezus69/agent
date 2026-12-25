@@ -45,4 +45,14 @@ Taken from what the owner told Claude, Astra and Neon between November and 24 De
 - "i wanted the swarm to do breakthrough not asking the swarm for next prompt"
 - "make sure next session is actually going to build the fucking brain we are after" "i want 120 stars in sm64 we want our agent to beat that game and other if brain is built properly"
 
+**24 December, 21:18, to the session that leads the team, asked whether a failed picture test ends the night:** "don't stop, change the eyes and keep building" "i want breakthrough and real scientific breakthrough that hasnt happened in this world and our swarm should be the first one to make it happen. We want superhuman agent"
+
+**24 December, 22:03, going to bed:** "make sure the new session actually builds the sense of progress" "I want positive results when i wake up" "i am expecting a breakthrough by any means necessary"
+
+**24 December, 23:48, after the test in which Opus steered our body (30% of the way in games nobody practised, the body alone 5%), asked whether a strong model may play along as the mind for now:** "we want our agent to work in real time, slow brain cant wait in games like Fortnite or Elden Ring or in real world when making breakfast" "our swarm needs to come up with breakthrough"
+
+**24 December, 23:52, when the line above had been read as "no slow model at all", which was wrong:** "yeah you are still not understanding, having slow brain in the loop help" "i better fucking not get behavior cloned model either"
+
+**24 December, 23:56, to the session that leads the team, which had asked "May Opus advise the brain while it plays, also in Mario?":** "Yes, count apart"
+
 **So this is counted, and nothing else:** put into a game it has never seen, alone and in real time, the agent looks, tries, remembers what came of it, does it differently, and gets further than before; and Super Mario 64, from the start of the game, star after star. Whoever watches the film must not be able to say that it is blind: it does not push against walls and does not try the same locked door again. With a black picture it must fail, or it has learned something by heart. Everything else is a means, and is dropped when it does not lead there.

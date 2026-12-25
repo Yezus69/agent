@@ -47,15 +47,15 @@ elif what == "halt":
     open(f"{JOBS}/{a[0]}.stop", "w").close()
 elif what == "run":
     p = argparse.ArgumentParser(prog="./run")
-    p.add_argument("--memory", default="12"), p.add_argument("--minutes", type=float, default=20), p.add_argument("--cards", type=int, default=1), p.add_argument("--wait", action="store_true"), p.add_argument("--expect", default="")
+    p.add_argument("--memory", default="12"), p.add_argument("--gb", type=float, default=10), p.add_argument("--minutes", type=float, default=20), p.add_argument("--cards", type=int, default=1), p.add_argument("--on", type=int, default=-1), p.add_argument("--alone", action="store_true"), p.add_argument("--wait", action="store_true"), p.add_argument("--expect", default="")
     p.add_argument("name"), p.add_argument("command", nargs=argparse.REMAINDER)
     p = p.parse_args(a)
     if not re.fullmatch(r"[\w.-]+", p.name) or not p.command or os.path.exists(f"{JOBS}/{p.name}.json"):
-        sys.exit("./run [--memory 12] [--minutes 20] [--cards 1] [--wait] --expect TEXT NAME COMMAND: every job needs a new name (letters, numbers, - and _) and a command")
+        sys.exit("./run [--memory 12] [--gb 10] [--minutes 20] [--cards 1] [--on CARD] [--alone] [--wait] --expect TEXT NAME COMMAND: every job needs a new name (letters, numbers, - and _) and a command")
     if p.cards and not p.expect.strip():
         sys.exit('What do you expect to come out? --expect "..." comes before NAME, a number where there is one; "it runs" if it is only a trial. Whoever knows beforehand what they expect notices when something new turns up')
     with open(f"{JOBS}/.{p.name}", "w") as f:
-        json.dump(dict(who=me, command=p.command[0] if len(p.command) == 1 else shlex.join(p.command), memory=float(p.memory.upper().rstrip("GIB")), minutes=p.minutes, cards=p.cards, expect=" ".join(p.expect.split())), f)
+        json.dump(dict(who=me, command=p.command[0] if len(p.command) == 1 else shlex.join(p.command), memory=float(p.memory.upper().rstrip("GIB")), gb=p.gb, minutes=p.minutes, cards=p.cards, on=p.on, alone=p.alone, expect=" ".join(p.expect.split())), f)
     os.rename(f"{JOBS}/.{p.name}", f"{JOBS}/{p.name}.json")
     wait(p.name, p.wait)
 elif what == "judge":
@@ -63,6 +63,6 @@ elif what == "judge":
         sys.exit("./judge FOLDER: a folder inside the common one that holds a brain the way the judge wants it")
     name = f"judge-{1 + sum(f.startswith('judge-') and f.endswith('.json') for f in os.listdir(JOBS))}"
     with open(f"{JOBS}/.{name}", "w") as f:
-        json.dump(dict(who=me, judge=a[0].rstrip("/"), command="", memory=20, minutes=40, cards=1), f)
+        json.dump(dict(who=me, judge=a[0].rstrip("/"), command="", memory=20, gb=8, minutes=40, cards=1), f)
     os.rename(f"{JOBS}/.{name}", f"{JOBS}/{name}.json")
     wait(name, True)

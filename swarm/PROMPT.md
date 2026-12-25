@@ -1,3 +1,13 @@
+ADDED ON 24 DECEMBER, 23:56. This changes one point under RULED OUT.
+Asked "May Opus advise the brain while it plays, also in Mario?", the owner answered: "Yes,
+count apart". So:
+- A slow strong model may give hints during play. The fast brain never waits for it, and
+  learns itself when to follow. Every number is told twice: the brain alone, and with hints.
+- The breakthrough counts alone, without hints.
+- Nothing is ever taught from what it says, least of all about Mario. No routes. No local
+  language model. No copy of anybody's presses or choices ("i better fucking not get
+  behavior cloned model either", 23:52).
+
 ADDED ON 24 DECEMBER, 21:15. This comes before everything below.
 The owner, word for word: "make sure next session is actually going to build the fucking
 brain we are after" "i want 120 stars in sm64 we want our agent to beat that game and

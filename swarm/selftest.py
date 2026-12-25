@@ -397,33 +397,110 @@ def a_crew_keeps_its_jobs_in_the_room_and_in_line():
         shutil.rmtree(work, ignore_errors=True)
 
 
+def one_training_at_a_time_can_have_a_card_to_itself():
+    """swarm crew: ./run --alone: no other job is put on that card while it runs, the others share what is left; a card lent to somebody outside gets no new job until its time is over"""
+    from . import crew
+    J = crew.Jobs(tempfile.mkdtemp(), [0, 1, 2], 10, print, 0)
+    FOLDERS.append(J.work)
+    was, crew.free = crew.free, lambda: {0: 20, 1: 20, 2: 20}
+    try:
+        J.on = dict(main=dict(cards=[1], alone=True), other=dict(cards=[0]))
+        assert J.pick(dict(cards=1)) == [2] and sorted(J.pick(dict(cards=3))) == [0, 2] and J.pick(dict(cards=0)) == []
+        J.on = dict(a=dict(cards=[0]), b=dict(cards=[1]))
+        assert J.pick(dict(cards=1)) == [2]
+        open(J.work + "/.lent", "w").write(f"2 {time.time() + 60}\n0 {time.time() - 1}\n")
+        assert J.pick(dict(cards=1)) == [0] and sorted(J.pick(dict(cards=3))) == [0, 1]
+    finally:
+        crew.free = was
+
+
+def a_job_goes_where_there_is_room_and_counts_with_what_it_holds():
+    """swarm crew: no job lands on a card that is full, nor beside one that has just begun and will fill it; who wants a card alone gets the roomiest; after four minutes a job counts with what it has held, not with what it asked for"""
+    from . import crew
+    J = crew.Jobs(tempfile.mkdtemp(), [0, 1, 2], 75, print, 0)
+    FOLDERS.append(J.work)
+    was = crew.free, crew.ACCOUNT
+    try:
+        crew.free = lambda: {0: 5, 1: 14, 2: 50}
+        now = time.time()
+        J.on = dict(old=dict(cards=[2], t=now - 500, memory=20), older=dict(cards=[2], t=now - 500, memory=20))
+        assert J.pick(dict(cards=1)) == [1] and J.pick(dict(cards=1, gb=20)) == [2] and J.pick(dict(cards=1, gb=4))[0] in (0, 1) and J.pick(dict(cards=1, gb=60)) == []
+        assert J.pick(dict(cards=1, alone=True)) == [2] and J.pick(dict(cards=1, on=2)) == [2] and J.pick(dict(cards=1, on=0)) == []
+        J.on["new"] = dict(cards=[1], t=now, memory=6)
+        assert J.pick(dict(cards=1)) == [2], "the job that has just begun will need what still looks free"
+        crew.ACCOUNT = J.work + "/account"
+        d = f"{crew.ACCOUNT}/user@{os.getuid()}.service/runs.slice/capped-crew-old-1225-001303-1.service"
+        os.makedirs(d), open(d + "/memory.stat", "w").write(f"anon {3 * 2**30}\nfile {9 * 2**30}\nshmem {2**30}\n")
+        assert J.held("old", J.on["old"]) == 1.4 * 4 + 1 and J.held("older", J.on["older"]) == 20 and J.held("new", J.on["new"]) == 6
+        open(d + "/memory.stat", "w").write(f"anon {2**30}\nshmem 0\n")
+        assert J.held("old", J.on["old"]) == 1.4 * 4 + 1, "what it held once it may need again"
+        open(crew.ACCOUNT + "/memory.stat", "w").write(f"anon {(crew.ROOM - 16) * 2**30}\nshmem 0\n")
+        assert J.fits(dict(memory=9)) and not J.fits(dict(memory=11)), "the one that has just begun still takes its 6"
+    finally:
+        crew.free, crew.ACCOUNT = was
+
+
+def a_line_on_the_board_wakes_whom_it_names():
+    """swarm crew: one name, several, or all but the one who wrote it; a name in the text wakes nobody"""
+    from .crew import called
+    assert called("00:16 outside -> claude-1, codex-1: look", "claude-1") and called("00:16 outside -> claude-1, codex-1: look", "codex-1")
+    assert called("00:16 codex-1 -> all: done", "claude-1") and not called("00:16 codex-1 -> all: done", "codex-1")
+    assert not called("00:16 codex-1 -> claude-2: ask claude-1 -> claude-1: or gemini-1", "claude-1") and not called("  a second line", "claude-1")
+
+
 def the_locked_judge_answers_everybody_and_cannot_be_fooled_by_a_late_change():
-    """swarm crew --judge: it judges a copy made when it was asked, in worlds drawn anew, tells all, and keeps every answer; a run on a card without an expectation is refused"""
+    """swarm crew --judge: it judges a copy made when it was asked, in worlds drawn anew, tells all, and keeps every answer; its folder sealed/ is open to it alone; a run on a card without an expectation is refused"""
     import subprocess
+    from . import crew
     from .crew import HERE, Jobs
     from .minds import REPO
     home = REPO + f"/runs/lab/swarm/selftest-{os.getpid()}-j"
-    work, said = home + "/work", []
+    work, said, was, crew.ACCOUNT = home + "/work", [], crew.ACCOUNT, home  # what else runs on this machine must not decide this
     try:
         for d in ("jobs", "out/brain", "tmp", ".seen"):
             os.makedirs(f"{work}/{d}")
-        os.makedirs(home + "/J")
-        open(home + "/J/judge.py", "w").write("import sys, time\ntime.sleep(0.7)\nprint(open(sys.argv[1] + '/brain').read(), 'worlds', sys.argv[3])\n")
+        os.makedirs(home + "/J/sealed")
+        open(home + "/J/sealed/answers", "w").write("coin collects"), open(home + "/J/README.md", "w").write("how to")
+        open(home + "/J/judge.py", "w").write("import sys, time\ntime.sleep(0.7)\nprint(open(sys.argv[1] + '/brain').read(), 'worlds', sys.argv[3], len(open(sys.argv[0][:-8] + 'sealed/answers').read()))\n")
         open(work + "/board.md", "w").close(), open(work + "/out/brain/brain", "w").write("first")
         for n in (1, 2):
             json.dump(dict(who="codex-1", judge="out/brain", command="", memory=4, minutes=1, cards=0), open(f"{work}/jobs/judge-{n}.json", "w"))
+        json.dump(dict(who="codex-1", command=f"cat {home}/J/README.md; cat {home}/J/sealed/answers", memory=1, minutes=1, cards=0), open(f"{work}/jobs/peep.json", "w"))
         J, t = Jobs(work, [], 10, lambda who, text: said.append((who, text)), time.time() + 40, judge=home + "/J"), time.time()
-        while len(said) < 2 and time.time() - t < 30:
+        while len(said) < 3 and time.time() - t < 30:
             J.step(), time.sleep(0.05)
             open(work + "/out/brain/brain", "w").write("changed")
         J.close()
         rows = [json.loads(l) for l in open(home + "/judge.jsonl")]
-        assert [w for w, _ in said] == ["all", "all"] and all("first worlds" in x for _, x in said), said
+        peep, said = open(work + "/jobs/peep.log").read(), [x for x in said if "peep" not in x[1]]
+        assert "how to" in peep and "collects" not in peep, peep
+        assert [w for w, _ in said] == ["all", "all"] and all("first worlds" in x and x.endswith(" 13") for _, x in said), said
         assert rows[0]["seed"] != rows[1]["seed"] and all(os.path.exists(r["copy"]) for r in rows), rows
         pen = subprocess.run([sys.executable, HERE + "/pen.py", "run", "codex-1", work, "codex-1", "name", "echo 1"], capture_output=True, text=True)
         assert pen.returncode and "expect" in pen.stderr and not os.path.exists(work + "/jobs/name.json"), pen
     finally:
+        crew.ACCOUNT = was
         shutil.rmtree(home, ignore_errors=True)
+
+
+def the_lead_passes_on_before_its_plan_runs_dry():
+    """swarm crew: when the plan of the house that leads comes to its reserve, a seat of another house leads, everybody hears it, and nobody of the first house is sent in any more"""
+    from . import crew as C
+    came, plan, home, old = [], iter([50, 90]), tempfile.mkdtemp(), (C.minds.start, C.minds.meters, C.minds.said, C.METERS)
+    P = lambda: type("P", (), dict(pid=0, poll=lambda self: 0))()
+    C.minds.start, C.minds.said, C.METERS = (lambda h, room, text, log, **k: came.append((os.path.basename(room), text.split(". ")[1][:14])) or P()), (lambda h, log: ("", 1, 1, "")), 1
+    C.minds.meters = lambda: dict(codex=next(plan, 90), claude=10, gemini=None)
+    try:
+        open(home + "/task.md", "w").write("{lead} hands it in")
+        threading.Timer(3, lambda: open(home + "/work/board.md", "a").write("00:00 outside -> all: once more\n")).start()
+        threading.Timer(6, lambda: open(home + "/STOP", "w").close()).start()
+        C.crew(home + "/task.md", ["claude-1", "codex-1", "gemini-1"], home, 2, [])
+        board = open(home + "/work/board.md").read()
+    finally:
+        C.minds.start, C.minds.meters, C.minds.said, C.METERS = old
+        shutil.rmtree(home, ignore_errors=True)
+    assert "claude-1 leads from now on, in place of codex-1" in board, board
+    assert ("codex-1", "You leads: giv") in came[:3] and came[-1][0] != "codex-1" and sum(w == "codex-1" for w, _ in came) < sum(w == "claude-1" for w, _ in came), came
 
 
 def nobody_begins_where_another_does():

@@ -65,6 +65,19 @@ def stop(p):
             os.killpg(p.pid, signal.SIGKILL)
 
 
+def waits(log):
+    """a Claude that has given its answer and lives on only because something it started in the background still runs"""
+    with open(log, "rb") as f:
+        f.seek(max(0, os.path.getsize(log) - 400000))
+        for line in reversed(f.read().split(b"\n")):
+            kind = line.partition(b'"type":"')[2].partition(b'"')[0] if line.startswith(b"{") else b""
+            if b'"type":"result"' in line and not line.startswith((b'{"type":"assistant"', b'{"type":"user"')):
+                return True
+            if kind in (b"assistant", b"user"):
+                return False
+    return False
+
+
 def said(house, log):
     """-> (its last words, tokens it wrote, tokens it read anew, why it ended if badly)"""
     rows = []
