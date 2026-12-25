@@ -8,6 +8,12 @@ What follows from that, in the words of the session that wrote this prompt:
 - The whole brain first, then always its weakest part: eyes, habit, notebook, choice,
   legs. There is always one in out/brain, and it always plays the real Mario on one card.
 - Training starts as soon as something can be trained, not after the last proof.
+- It has to know by itself whether it is getting closer to the goal. This sense of progress
+  is learned, not a hand-written list of what is good, and every shift builds on it and
+  reports its number. (The owner, 22:03: "make sure the new session actually builds the
+  sense of progress".) LAB.md says from what it learns and how it is asked.
+- The owner is asleep from 22:05. Ask nothing, wait for nothing, start the next shift as
+  soon as one ends. "I want positive results when i wake up": measured ones.
 - Mario is counted in stars. 120 is the game beaten. After the five cold starts the brain
   plays on, without save states, with the game's own save file, as a child would. What it
   finds out there itself it keeps. What you see there never goes into its practice.
