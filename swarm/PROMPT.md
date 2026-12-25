@@ -35,9 +35,9 @@ WHAT WE HAVE
 - About 60 3D games with real physics, built by agents in about a day (branch
   practice-worlds). Save states are allowed there: copy a running game and see what
   other ways would have brought. In Mario they are not allowed.
-- Speed nobody has used: without pictures, 144 of these games and a brain of 7 million
-  weights live together at 43,100 moments a second on one graphics card (swarm/live).
-  That is 3.7 billion a day. We practised at 290 a second.
+- Speed nobody has used: without pictures, 144 copies of these games and a brain of
+  7 million weights run together at 43,100 moments a second on one graphics card
+  (swarm/live). That is 3.7 billion a day. We practised at 290 a second.
 - A warning: today's player won only 3 of 48 games even with a perfect guide. A clever
   mind on top of it is not enough.
 - A sign that it can work: DeepMind's AdA (2023) got better from try to try in worlds it
@@ -72,7 +72,8 @@ HOW TO WORK
    each new star cost less than the last?
 
 RULES
-- This text is also in swarm/PROMPT.md. Read it again before every step, so you do not drift.
+- This text is also in swarm/PROMPT.md. Read it again before every step, so that you
+  do not drift.
 - Before you build, Astra holds your plan against my goal ("swarm advise"). Before I
   hear a result, "swarm check" tries to break it. Before anyone calls an idea new,
   "swarm new" looks for who did it first.
