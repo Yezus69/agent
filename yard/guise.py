@@ -12,7 +12,7 @@ from yard.stage import RUNS
 
 SWAP = 8  # the first eight buttons may change places: a b x y l r zl zr
 NAME = r"ZL|ZR|[ABXYLR]"
-SIGNS = re.compile(rf"(?P<open>[\[(])(?P<in>{NAME})(?P<shut>[\])])|(?P<verb>\b(?:[Pp]ress|PRESS|[Hh]old|HOLD|[Tt]ap|TAP|[Pp]ush|PUSH|[Ww]ith|WITH|[Bb]utton|BUTTON)\s+)(?P<after>{NAME})\b|^(?P<alone>{NAME})(?=$|[\s:]+[▶►>]|:)|(?<![\w'])(?P<free>ZL|ZR|[BXYLR])(?![\w'])")
+SIGNS = re.compile(rf"(?P<open>[\[(])(?P<in>{NAME})(?P<shut>[\])])|(?P<verb>\b(?:[Pp]ress|PRESS|[Hh]old|HOLD|[Tt]ap|TAP|[Pp]ush|PUSH|[Ww]ith|WITH|[Bb]utton|BUTTON)\s+)(?P<after>{NAME})\b|^(?P<alone>{NAME})(?=$|[\s:]+[▶►>]|:)|(?<![\w'])(?P<free>ZL|ZR|[BXYLR]|A(?=\s+[A-Z]))(?![\w'])")
 
 
 @lru_cache(None)
@@ -47,7 +47,7 @@ class Guise:
         """What a game says of itself, in another wording; now and then only some of it, now and then nothing at all."""
         on = lambda p: r.random() < p * much
         W, manual, title, what = wordings(game), about.get("manual", ""), about.get("title", ""), {}
-        put = lambda t: re.sub(r"\{(\w+)\}", lambda m: self.called.get(m[1].upper(), m[1].upper()), t)
+        put = lambda t: re.sub(r"\{(\w+)\}", lambda m: self.called.get(k := m[1].upper().removeprefix("D_"), k), t)
         if W and on(0.75):
             manual = put(W["manuals"][r.integers(len(W["manuals"]))])
         else:
@@ -62,6 +62,10 @@ class Guise:
             if k in BUTTONS:
                 other = W.get("buttons", {}).get(k)
                 what[BUTTONS[self.back[BUTTONS.index(k)]]] = put(other[r.integers(len(other))]) if other and on(0.75) else self.renamed(v)
+        silent = [k for k in what if on(0.05)]  # of these the booklet does not say what they do: one has to find out
+        what.update({k: "" for k in silent})
+        if not {"a", "b"} & what.keys():  # with one of these two one goes on when somebody has spoken: a button that no booklet names never comes to the hands
+            what["a"] = ["Go on", "Accept, next", "Yes", ""][r.integers(4)]
         return dict(title=title, manual=manual, buttons=dict(sorted(what.items())))
 
     def renamed(self, text):
@@ -90,6 +94,10 @@ class Guise:
     def from_game(self, pads):
         pads = np.asarray(pads, np.float32)
         return np.concatenate([pads[..., :4] * self.sign, pads[..., 4:][..., self.of]], -1)
+
+    def seen_as(self, button):
+        """The game's button (its place in PAD) as this player has it on its gamepad"""
+        return int(np.flatnonzero(np.asarray(self.of) == button - 4)[0]) + 4
 
     def truth(self, t):
         """The truth of a moment as it is behind the looking-glass (a copy)."""

@@ -1,6 +1,7 @@
 """Reading what stands on the screen: objectives, button hints, speech boxes, signs. A small open text reader (PP-OCRv6) finds the lines of writing and says what they are.
 So a game never seen before can say in words what it wants, and the player understands it as it understands the booklet."""
 import json
+import re
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -10,10 +11,12 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from yard.player import LONG, SIGNS, WORDS
-from yard.words import words_of
+from yard.player import BUTTONS, LONG, SIGNS, WORDS
+from yard.words import meaning, words_of
 
 MODELS, NET = Path.home() / "models/pp-ocrv6", Path.home() / "models/embeddinggemma-2"
+NAME = r"ZL|ZR|[ABXYLR]|START|SELECT"
+ASKS = re.compile(rf"[\[(]\s*({NAME})\s*[\])]|(?<![\w'])(ZL|ZR|[BXYLR]|START|SELECT|A(?=\s*[:>▶►]|\s+[A-Z0-9]|\s*$))(?![\w'])|\b(?i:press|hold|tap|push|with|button)\s+(A)\b")  # a button named on the screen; a lone A may be only a word
 WIDE = 320  # a line is read at 48 x 320; longer ones are pressed together a little
 
 
@@ -69,6 +72,37 @@ class Reader:
         return [sorted(o, key=lambda l: l[1][1]) for o in out]
 
 
+def asks(line):
+    """Which buttons a line on the screen names, and what it says they do now: "[X] Pick up the bell  [B] Throw" -> [(2, "Pick up the bell"), (1, "Throw")]"""
+    found, out = [(m.start(), m.end(), BUTTONS.index(next(g for g in m.groups() if g).lower())) for m in ASKS.finditer(line)], []
+    plain = lambda t: "" if (t := t.strip(" :>▶►-–·•/|[]()+&!.,")).lower() in ("or", "and", "then", "press", "hold", "tap", "push") else t
+    for j, (a, z, k) in reversed(list(enumerate(found))):
+        after = plain(line[z : found[j + 1][0] if j + 1 < len(found) else None])
+        out.append((k, after or (out[-1][1] if out else plain(line[:a]) if len(found) == 1 else "")))  # "ZL + A Long leap": both; "Swat it with [B]": it stands before
+    return out[::-1]
+
+
+def prompts(lines):
+    """The same for all that stands on the screen: lines of (text, (x, y, w, h)). A name that stands alone belongs to what stands right of it, and if there is nothing one goes on with it"""
+    out = []
+    for text, (x, y, w, h) in lines:
+        for k, what in asks(text):
+            if not what:
+                near = [(a, t) for t, (a, b, _, g) in lines if t != text and abs(b + g / 2 - y - h / 2) < 0.7 * h and -h < a - x - w < 4 * h]
+                what = min(near)[1] if near else "go on"
+            out.append((k, what))
+    return out
+
+
+def beside(page, told):
+    """What stands on the screen, and before it what somebody who watches says to the player (Signs.tell): it reads both alike"""
+    if told is None:
+        return page
+    k = min(len(told["vec"]), SIGNS // 2)
+    page = page or dict(vec=told["vec"][:0], at=told["at"][:0], keys=[], lines=[])
+    return dict({x: np.concatenate([told[x][:k], page[x][: SIGNS - k]]) for x in ("vec", "at")}, keys=told["keys"][:k] + page["keys"][: SIGNS - k], lines=told["lines"] + page["lines"], hints=page.get("hints", {}))
+
+
 class Signs:
     """Reads while the game goes on: look() begins, got() has the pages when they are done. A page: its words as numbers, as the booklet's are, and where on the screen each stands."""
 
@@ -107,11 +141,18 @@ class Signs:
             k = len(v)
             vec.append(v), at.append(np.stack([x + w * (np.arange(k) + 0.5) / max(1, k), np.full(k, y + h / 2), np.full(k, w), np.full(k, h)], 1)), keys.extend((text, j) for j in range(k))
             words += k
-        return dict(vec=np.concatenate(vec) if vec else np.zeros((0, WORDS), np.float16), at=np.concatenate(at).astype(np.float32) if at else np.zeros((0, 4), np.float32), keys=keys, lines=[t for t, _ in lines])
+        hints = {}
+        for k, what in prompts(lines):
+            hints.setdefault(k, []).append(meaning(torch.from_numpy(self.known[what])).numpy() if len(self.known.get(what, ())) else np.zeros(WORDS, np.float32))
+        return dict(hints={k: np.mean(v, 0).astype(np.float16) for k, v in hints.items()}, vec=np.concatenate(vec) if vec else np.zeros((0, WORDS), np.float16), at=np.concatenate(at).astype(np.float32) if at else np.zeros((0, 4), np.float32), keys=keys, lines=[t for t, _ in lines])
+
+    def tell(self, text):
+        """A line said to the player, as a page (see beside): its words stand just above the picture. Worked out aside: .result()"""
+        return self.hand.submit(lambda: (self.spell([text]), self._page([(text, (0.1, -0.1, 0.8, 0.06))]))[1])
 
     def _read(self, rgb, names):
         L = [[(f(t), at) for t, at in l] for f, l in zip(names, self.reader(rgb))]
-        self.spell([t for l in L for t, _ in l])
+        self.spell([t for l in L for t, _ in l] + [what for l in L for _, what in prompts(l)])
         return [self._page(l) for l in L]
 
     def look(self, rgb, whose, names=None):

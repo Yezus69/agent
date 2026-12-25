@@ -261,6 +261,8 @@ func make(what: Variant, tall := 0.0) -> Node3D:
 		look.transform = Transform3D(Basis.from_scale(Vector3.ONE * k)) * look.transform
 	n.set_meta("lib", e.id)
 	n.set_meta("k", k)
+	n.set_meta("entry", e)
+	n.add_to_group("lib")
 	var p := _player(n)
 	if p:
 		p.callback_mode_process = AnimationMixer.ANIMATION_CALLBACK_MODE_PROCESS_PHYSICS

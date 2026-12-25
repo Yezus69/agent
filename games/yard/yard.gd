@@ -34,6 +34,7 @@ const KIDS := 65536
 const OWN := 294912  # whole ways of going on that the pupil has in mind
 const FRAME := 327680
 const DEPTH := 1556480
+const STOCK := 322560  # what else out of the library is in sight, once a second, so that one learns what things are called
 const BLOCK := 1638400
 
 # ---- what a game may use -------------------------------------------------------------------------------------------
@@ -41,6 +42,11 @@ var me: Node3D  ## the body the player steers now; its origin is at its feet
 var tall := 1.7  ## how high that body is, in metres
 var r := RandomNumberGenerator.new()  ## chance while playing
 var health := 1.0
+var steps := {}  # what has been done on the way to the next gain, by what it was called when it was wanted (stepped)
+var detours := {}  # what came between without anything having been reached, and what was wanted before it
+var wish := {}  # what was wanted at the last decision, and how far that was
+var step_done := 0  # whether a step was done just now
+var steps_done := 0  # how many in this life
 var progress := 0.0  ## share of the whole game done
 var hard := 0.5  ## 0: a small child wins, 1: hard for a good player
 var pad := PackedFloat32Array()  ## what is pressed now, in the order of PAD
@@ -135,7 +141,10 @@ var step := 0  # decisions in this life
 var tick := 0
 var lines := []
 var top := 4.0  # the fastest this body was seen moving
+var paces := [0.0, 0.0, 0.0]  # how fast it was at the last three decisions
 var ask := 0  # how many copies the next search may use
+var search := false  # in this life every goal counts as hidden until it has been in sight: one has to look for it
+var errand := {}  # somebody who watches wants the player to go somewhere else for a while: that comes before what the game wants (yard/crowd.py)
 var feel := {}  # how the player's body and camera differ in this life from what the game asked for; the kit's hero and camera go by it
 var talk: Node  # speech boxes over the game, when those who practise want them
 var yes := [4, 5]  # the buttons that go on when somebody has spoken, as places in PAD: A and B, unless those who practise call the buttons otherwise in this life
@@ -212,6 +221,8 @@ func new_life(name_: String, seed_: int) -> void:
 	for c in get_tree().root.get_children():
 		if c != self and c.name != "Lib" and c != talk:
 			c.free()
+	var world_was := get_tree().root.world_3d  # it has to live until the picture has let go of it
+	get_tree().root.world_3d = World3D.new()  # the old one hands out the numbers of the bodies that were there before, and the same pads would lead elsewhere: a life that begins inside a recorded play would not come to where that play was
 	get_tree().paused = false
 	Engine.time_scale = 1.0
 	press(PackedFloat32Array(range(PAD.size()).map(func(_i): return 0.0)))
@@ -225,15 +236,24 @@ func new_life(name_: String, seed_: int) -> void:
 	progress = 0.0
 	ended = 0
 	deaths = 0
+	steps = {}
+	detours = {}
+	wish = {}
+	step_done = 0
+	steps_done = 0
 	done = {}
 	step = 0
 	top = 4.0
+	paces = [0.0, 0.0, 0.0]
 	life += 1
 	lines = []
 	teacher.last = []
 	teacher.late = PackedFloat32Array(range(PAD.size()).map(func(_i): return 0.0))  # most press a moment after they see
 	idea = PackedFloat32Array()
 	feel = _feel(seed_) if args.has("feel") else {}
+	errand = {}
+	if search:
+		feel.bare = true
 	var make = load("res://play/%s/game.gd" % name_)
 	game = make.new()
 	game.name = "Game"
@@ -254,7 +274,7 @@ func new_life(name_: String, seed_: int) -> void:
 	now = {"gain": 0.0, "treat": 0.0, "hurt": 0.0, "died": 0}
 	tick = -2 * EVERY  # let everything settle
 	if role == "stage":
-		var t := JSON.stringify({"game": name_, "seed": seed_, "about": card, "things": things.map(func(t): return [t.id, t.kind])}).to_utf8_buffer()
+		var t := JSON.stringify({"game": name_, "seed": seed_, "about": card, "spots": spots.size(), "things": things.map(func(t): return [t.id, t.kind])}).to_utf8_buffer()
 		_text(TEXT, t)
 
 
@@ -278,6 +298,7 @@ func _tick() -> void:  # before every node of this physics step
 	if life == 0 and role in ["solo", "human"]:
 		hard = float(args.get("hard", "0.5"))
 		new_life(games[0], int(args.get("seed", "1")))
+		tick -= 1  # as in the drawn game, where a life begins at the end of a step
 	if role == "human":
 		return
 	tick += 1
@@ -289,6 +310,14 @@ func _tick() -> void:  # before every node of this physics step
 		return
 	if role == "solo":
 		_alone()
+		return
+	if game and before and not ended:  # this life begins in the middle of a game: what was pressed up to there is pressed again, without pictures
+		measure()
+		now = {"gain": 0.0, "treat": 0.0, "hurt": 0.0, "died": 0}
+		go(before.slice(step * PAD.size(), (step + 1) * PAD.size()))
+		if step * PAD.size() >= before.size():
+			before = PackedFloat32Array()
+			yes = yes_then
 		return
 	if game:
 		measure()
@@ -314,6 +343,7 @@ func _tick() -> void:  # before every node of this physics step
 		h = host.take_floats(HEAD_DRAWN if role == "stage" else HEAD, 64)
 		if role == "stage" and h[63] != 1.0:  # somebody who does not know of it yet
 			h = host.take_floats(HEAD, 64)
+		_sent(h)
 		if h[0] != 3.0:
 			break
 		if h[8] == 1.0:  # look ahead aside from this very moment; the game may go on at once
@@ -336,7 +366,12 @@ func _tick() -> void:  # before every node of this physics step
 	aside = h[8] == 1.0
 	if h[0] == 1.0:
 		hard = h[5]
+		search = h[19] > 0.0
 		yes = [int(h[10]), int(h[11])] if h[10] > 0.0 else [4, 5]
+		before = host.take_floats(FRAME, int(h[20]) * PAD.size()) if h[20] > 0.0 else PackedFloat32Array()
+		if before:
+			yes_then = yes
+			yes = [int(h[21]), int(h[22])] if h[21] > 0.0 else [4, 5]
 		new_life(games[int(h[3])], int(h[1]))
 	elif h[0] == 2.0:
 		get_tree().quit()
@@ -357,6 +392,17 @@ func _look_ahead() -> bool:
 		_answer(plan)
 		host.leave(0)
 	return false
+
+
+## An errand begins (or goes on, or is over): to a thing, by its number, or to a place.
+func _sent(h: PackedFloat32Array) -> void:
+	errand = {}
+	if h[14] > 0.0:
+		var at = Vector3(h[16], h[17], h[18])
+		for t in things:
+			if t.id == int(h[15]) and is_instance_valid(t.node):
+				at = t.node
+		errand = {"what": "errand %d" % int(h[14]), "at": at, "radius": 0.8}
 
 
 func _answer(plan: PackedFloat32Array) -> void:
@@ -407,12 +453,46 @@ func press(p: PackedFloat32Array) -> void:
 
 
 ## Where things stand: what is in sight, how fast one moves, which places one has been to.
+## Many a gain takes several steps nobody rewards: fetch the pot, set it on the stove, light the fire. One of them is done when one has been at what was wanted and now something else is wanted; it is undone when that is wanted again. So who does and undoes gets nothing.
+## -> 1 done, -1 undone, 0 neither. To be asked once at every decision, in the copies too
+func stepped(w: Dictionary) -> int:
+	if w and w.at is Object and w.at == me and now.gain <= 0.0:  # a menu, a text, a button pressed where one stands: no place one has come to. What was wanted before is still what is wanted
+		return 0
+	var was := wish
+	wish = {"what": w.what, "left": w.left, "near": 5.5 if w.whole else maxf(1.5, 0.4 * top)} if w and not (w.at is Object and w.at == me) else {}
+	if now.gain > 0.0:
+		steps = {}
+		detours = {}
+		return 0
+	if not w or not was or w.what == was.what:
+		return 0
+	if steps.has(w.what):
+		steps.erase(w.what)
+		if OS.has_environment("YARD_TELL") and not teacher.copy:
+			printerr("step ", step, " UNDONE: ", w.what)
+		return -1
+	if was.left > was.near:
+		if not w.whole and not detours.has(w.what):
+			detours[w.what] = was.what
+		return 0
+	if detours.get(was.what, "") == w.what:  # it only had to be done because one had let go of it: off the horse and on again is no way to get on
+		detours.erase(was.what)
+		return 0
+	steps[was.what] = true
+	if OS.has_environment("YARD_TELL") and not teacher.copy:
+		printerr("step ", step, " done: ", was.what, " (", snappedf(was.left, 0.1), " m) -> ", w.what)
+	return 1
+
+
 func measure() -> void:
 	things = things.filter(func(t): return is_instance_valid(t.node) and t.node.is_inside_tree())
 	if not is_instance_valid(me) or not me.is_inside_tree():
 		return
 	var v := _speed()
-	top = maxf(top, minf(Vector2(v.x, v.z).length(), 30.0))
+	paces = [paces[1], paces[2], minf(Vector2(v.x, v.z).length(), 30.0)]
+	var by_size := paces.duplicate()
+	by_size.sort()
+	top = maxf(2.0, maxf(0.999 * top, by_size[1]))  # one fling through the air is no pace of one's own, and who got off the horse is slow again
 	if step == 0:
 		low = me.global_position.y
 		for k in spots:
@@ -427,6 +507,8 @@ func measure() -> void:
 			t.visible = t.node.is_visible_in_tree() and sees(cam, t.node.global_position + Vector3(0, 0.5 * t.size.y, 0), t.node)
 			t.seen = t.seen or t.visible
 	_stand()
+	step_done = stepped(want())
+	steps_done += maxi(step_done, 0)
 
 
 ## Which place one is at: also in the teacher's copies, so that every place passed on the way counts as progress.
@@ -465,6 +547,8 @@ func _speed() -> Vector3:
 ## The first thing one would go for now, made whole: target, next step on the way, metres left.
 func want() -> Dictionary:
 	var all: Array = game.wants() if game else []
+	if errand and is_instance_valid(me):
+		all = [errand] if not errand.at is Object or is_instance_valid(errand.at) else all
 	if all.is_empty() or not is_instance_valid(me):
 		return {}
 	var w: Dictionary = all[0]
@@ -473,7 +557,7 @@ func want() -> Dictionary:
 		return {}
 	var goal: Vector3 = at.global_position if at is Node3D else at
 	var looking := false
-	if w.get("hidden", false) and at is Node3D:
+	if (w.get("hidden", false) or search and spots and not errand) and at is Node3D:
 		for t in things:
 			if t.node == at and not t.seen:
 				looking = true
@@ -488,14 +572,14 @@ func want() -> Dictionary:
 	var left: float = maxf(0.0, path.left - w.get("radius", 0.5))
 	if w.has("far") and not looking:
 		left = w.far.call() + (path.left - me.global_position.distance_to(goal) if path.steps > 1 else 0.0)
-	return {"what": w.get("what", "") + ("?" + path.to if looking else ""), "verb": w.get("verb", "go"), "at": at, "goal": goal, "next": path.next, "left": left, "press": w.get("press", ""), "looking": looking, "how": path.how}
+	return {"what": w.get("what", "") + ("?" + path.to if looking else ""), "verb": w.get("verb", "go"), "whole": w.has("far") and not looking, "at": at, "goal": goal, "next": path.next, "left": left, "press": w.get("press", ""), "looking": looking, "how": path.how, "way": path.way}
 
 
 ## How to get there over the places and the ways between them: what to go for next, metres still to go, how many more places, how the next stretch is gone.
 func _path(goal: Vector3, looking: bool) -> Dictionary:
 	var p := me.global_position
 	if spots.is_empty():
-		return {"next": goal, "left": _gap(p, goal), "steps": 1, "how": "walk", "to": ""}
+		return {"next": goal, "left": _gap(p, goal), "steps": 1, "how": "walk", "to": "", "way": [goal]}
 	var near := _near(p)
 	var a := here if here and _gap(p, spots[here].pos) < 2.5 * _gap(p, spots[near].pos) + 3.0 else near
 	var b := ""
@@ -510,7 +594,7 @@ func _path(goal: Vector3, looking: bool) -> Dictionary:
 		b = _near(goal)
 	var ways := _spread(b, true)
 	if b == a or b == near and ways.how.has(a) and ways.by[a] == b or not ways.left.has(a):
-		return {"next": goal, "left": _gap(p, goal), "steps": 1, "how": "walk", "to": b}
+		return {"next": goal, "left": _gap(p, goal), "steps": 1, "how": "walk", "to": b, "way": [goal]}
 	var first := ""
 	var least := 1e9
 	var how := "walk"
@@ -524,10 +608,17 @@ func _path(goal: Vector3, looking: bool) -> Dictionary:
 			how = e.how
 	var end: Vector3 = spots[b].pos
 	if first == "" or first == b and not looking and _gap(p, goal) + _gap(goal, end) < 1.15 * _gap(p, end) + 1.0:  # the goal lies before the next place: straight there, so that what is left never jumps
-		return {"next": goal, "left": _gap(p, goal), "steps": 1, "how": how if first else "walk", "to": b}
-	return {"next": spots[first].pos, "left": least + (0.0 if looking else _gap(spots[b].pos, goal)), "steps": 2, "how": how, "to": b}
+		return {"next": goal, "left": _gap(p, goal), "steps": 1, "how": how if first else "walk", "to": b, "way": [goal]}
+	var way := []  # all the places on the way, for whoever has to say where it leads
+	var k := first
+	while k and way.size() < (6 if teacher.copy else 14):
+		way.append(spots[k].pos)
+		k = ways.by.get(k, "")
+	return {"next": spots[first].pos, "left": least + (0.0 if looking else _gap(spots[b].pos, goal)), "steps": 2, "how": how, "to": b, "way": way + [goal]}
 
 
+var before := PackedFloat32Array()  # what is pressed before a life begins that does not begin at the beginning
+var yes_then := [4, 5]
 var _spreads := {}
 
 
@@ -614,7 +705,7 @@ func truth(cam: Camera3D) -> PackedFloat32Array:
 	o[2] = ended
 	o[3] = progress
 	o[4] = health
-	o[5] = now.gain
+	o[5] = now.gain + (0.001 if step_done > 0 else 0.0)  # a step on the way feels like coming forward, too
 	o[6] = now.hurt
 	o[7] = now.died
 	o[8] = _hash()
@@ -651,6 +742,10 @@ func truth(cam: Camera3D) -> PackedFloat32Array:
 		o[56] = w.left
 		o[57] = float(w.looking)
 		o[58] = PAD.find(w.press)
+		o[64] = w.way.size()
+		for j in w.way.size():
+			for i in 3:
+				o[65 + 3 * j + i] = w.way[j][i]
 		for t in things:
 			if t.node is Node3D and w.at is Node3D and t.node == w.at:
 				o[59] = t.id
@@ -661,6 +756,10 @@ func truth(cam: Camera3D) -> PackedFloat32Array:
 	for t in things.slice(0, 120):
 		if t.visible:
 			names[str(hash(t.kind) & 0xFFFFFF)] = t.kind
+	if step % 10 == 0 or step < 2:
+		_stock(cam, names)
+	elif step % 10 == 1:
+		host.put_floats(STOCK, PackedFloat32Array([0.0]))
 	_text(NAMES, JSON.stringify(names).to_utf8_buffer())
 	var i := 112
 	for t in things.slice(0, 120):
@@ -682,11 +781,38 @@ func truth(cam: Camera3D) -> PackedFloat32Array:
 	return o
 
 
+## The biggest things out of the library that are in the picture, with their names.
+func _stock(cam: Camera3D, names: Dictionary) -> void:
+	var all := []
+	var known := {}
+	for t in things:
+		known[t.node] = true
+	for n: Node3D in get_tree().get_nodes_in_group("lib"):
+		if cam == null or known.has(n) or known.has(n.get_parent()) or not n.is_visible_in_tree():
+			continue
+		var far := cam.global_position.distance_to(n.global_position)
+		if far > 45.0 or far < 0.5:
+			continue
+		var e: Dictionary = n.get_meta("entry", {})
+		var size: Vector3 = Vector3(e.size[0], e.size[1], e.size[2]) * float(n.get_meta("k")) * n.global_basis.get_scale() if e else Vector3.ZERO
+		if maxf(size.x, maxf(size.y, size.z)) / far < 0.04 or not cam.is_position_in_frustum(n.global_position + Vector3(0, size.y / 2, 0)):
+			continue
+		all.append([size.length() / far, n, size, str(e.what)])
+	all.sort_custom(func(a, b): return a[0] > b[0])
+	var o := PackedFloat32Array([mini(all.size(), 60), 0, 0, 0, 0, 0, 0, 0])
+	for a in all.slice(0, 60):
+		var p: Vector3 = a[1].global_position
+		names[str(hash(a[3]) & 0xFFFFFF)] = a[3]
+		o.append_array([hash(a[3]) & 0xFFFFFF, 0.0, p.x, p.y, p.z, a[2].x, a[2].y, a[2].z])
+	host.put_floats(STOCK, o)
+
+
 func where() -> PackedFloat32Array:
 	var p := me.global_position if is_instance_valid(me) and me.is_inside_tree() else Vector3.ZERO
 	var o := PackedFloat32Array([progress, health, deaths, ended, p.x, p.y, p.z, mini(things.size(), 90)])
 	for t in things.slice(0, 90):
 		o.append_array([t.id, t.node.global_position.x, t.node.global_position.y, t.node.global_position.z])
+	o.append(steps_done)
 	return o
 
 
@@ -718,7 +844,7 @@ func _text(at: int, t: PackedByteArray) -> void:
 func _alone() -> void:
 	measure()
 	if solo.is_empty():
-		solo = {"t": host.wall(), "plan": PackedFloat32Array(), "at": 0, "tries": int(args.get("copies", "24")), "hold": int(args.get("hold", "3")), "last": float(args.get("minutes", "3")) * 600.0, "r": RandomNumberGenerator.new(), "way": []}
+		solo = {"t": host.wall(), "plan": PackedFloat32Array(), "at": 0, "tries": int(args.get("copies", "24")), "hold": int(args.get("hold", "3")), "last": float(args.get("minutes", "3")) * 600.0, "r": RandomNumberGenerator.new(), "way": [], "pads": PackedFloat32Array()}
 	if step == 5:
 		solo.loose = get_tree().root.find_children("*", "RigidBody3D", true, false).map(func(b): return [b, b.global_position])
 	var late: bool = host.wall() - solo.t > float(args.get("clock", "1e9"))  # the machine is busy: say how far it came
@@ -727,6 +853,8 @@ func _alone() -> void:
 		var out := {"game": games[0], "seed": int(args.get("seed", "1")), "end": ["time ran out", "lost", "won"][ended], "progress": snappedf(progress, 0.001), "seconds": step / 10.0, "deaths": deaths, "notes": lines, "way": solo.way,
 			"did": done, "lost": lost, "late": late, "loose": loose.size(), "moved": loose.filter(func(b): return b[0].is_inside_tree() and b[0].global_position.distance_to(b[1]) > 0.4).size()}
 		print("RESULT ", JSON.stringify(out))
+		if args.has("keep"):  # all that was pressed: others may begin where this one came to (yard/ways.py)
+			FileAccess.open(args.keep, FileAccess.WRITE).store_buffer(solo.pads.to_byte_array())
 		host.finish(0)
 		return
 	if step % 10 == 0 and is_instance_valid(me):
@@ -752,5 +880,6 @@ func _alone() -> void:
 			else:
 				p = pad
 	solo.at += 1
+	solo.pads.append_array(p)
 	now = {"gain": 0.0, "treat": 0.0, "hurt": 0.0, "died": 0}
 	go(p)

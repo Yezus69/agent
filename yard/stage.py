@@ -7,7 +7,6 @@ import json
 import mmap
 import os
 import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -17,9 +16,9 @@ RUNS = Path(os.environ.get("YARD_RUNS", "/home/yezus/agent/runs/lab/worlds/20261
 HOME = Path(__file__).resolve().parent.parent / "games"
 PAD = ["lx", "ly", "rx", "ry", "a", "b", "x", "y", "l", "r", "zl", "zr", "start", "select", "up", "down", "left", "right"]
 READY, GO, TWIN_READY, TWIN_GO, HEAD, PADS, TRUTH, WHERE, PLAN, TEXT, KIDS, FRAME, DEPTH, BLOCK, WISH, NAMES = 0, 64, 128, 192, 256, 512, 1024, 9216, 12288, 24576, 65536, 327680, 1556480, 1638400, 49152, 57344  # as in games/yard/yard.gd
-OWN = 294912
+OWN, STOCK = 294912, 322560
 THOUGHT, FIXED, HEAD_DRAWN = 224, 14336, 16384
-AHEAD, SEG, AFTER, SLOT, W, H = 24, 3, 8, 1024, 640, 480  # AHEAD, SEG, AFTER, SLOT as in games/yard/teacher.gd
+AHEAD, SEG, AFTER, SLOT, W, H = 24, 3, 9, 1024, 640, 480  # AHEAD, SEG, AFTER, SLOT as in games/yard/teacher.gd
 C = ctypes.CDLL("libc.so.6", use_errno=True)
 PAGES = dict(GLIBC_TUNABLES="glibc.malloc.hugetlb=1")  # big memory pages: copying a running game then takes half the time
 SHADERS = dict(__GL_SHADER_DISK_CACHE_PATH=str(RUNS / "shaders"), __GL_SHADER_DISK_CACHE_SIZE="40000000000", __GL_SHADER_DISK_CACHE_SKIP_CLEANUP="1")  # what the card's driver has prepared once stays prepared
@@ -53,17 +52,6 @@ def turn(what, places):
         [f.close() for f in files]
 
 
-def one_at_a_time(held=[]):
-    """Only one of the programs that try games out draws pictures at any time: each drawn game needs more than a gigabyte, and the practice needs the rest. It is let go when the program ends"""
-    if not held:
-        held.append(open(RUNS / "logs/drawing.lock", "w"))
-        try:
-            fcntl.flock(held[0], fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print("another game is being drawn just now; this one waits for its turn (a few minutes at most)", file=sys.stderr, flush=True)
-            fcntl.flock(held[0], fcntl.LOCK_EX)
-
-
 class Stage:
     def __init__(self, games, room=HOME, card=0, pictures=True, twin=True, display=":77", log=None, engine="yardgodot", extra=()):
         self.games, self.room, self.name, self.log = list(games), Path(room), f"yard_{os.getpid()}_{id(self):x}", log
@@ -88,7 +76,6 @@ class Stage:
         start = lambda cmd: subprocess.Popen(cmd, env=env, stdout=self.out, stderr=self.out, stdin=subprocess.DEVNULL)
         draw = go + ["--display-driver", "x11", "--rendering-driver", "vulkan", "--audio-driver", "Dummy", "--disable-vsync", "--disable-render-loop", "--gpu-index", str(card)] + tail + ["--role=stage"]
         if pictures:
-            one_at_a_time()
             self.jobs["stage"] = start(draw)
         if twin:
             self.jobs["twin"] = start(go + ["--headless"] + tail + ["--role=twin"])
@@ -130,9 +117,12 @@ class Stage:
         if "twin" in self.jobs:
             self._post(TWIN_GO)
 
-    def start(self, seed, game=0, hard=0.5, copies=0, aside=False, yes=(4, 5)):
-        """A new game, laid out from seed; begun() says when it stands. yes: which buttons (places in PAD) end a talk"""
+    def start(self, seed, game=0, hard=0.5, copies=0, aside=False, yes=(4, 5), search=False, before=(), before_yes=(4, 5)):
+        """A new game, laid out from seed; begun() says when it stands. yes: which buttons (places in PAD) end a talk. search: every goal has to be looked for. before: what is pressed first of all, tick by tick and without pictures: so a life begins in the middle of a game; before_yes: with which buttons a talk ended then"""
         self.head[:12] = 1, seed, 0, game, copies, hard, 0, 0, aside, 0, *yes
+        self.head[14], self.head[19], self.head[20], self.head[21], self.head[22] = 0, search, len(before), *before_yes
+        if len(before):  # there is no picture yet: its place is free
+            np.frombuffer(self.mem, np.float32, np.size(before), FRAME)[:] = np.ravel(before)
         self.open = {"stage": READY, "twin": TWIN_READY}
         self.open = {who: at for who, at in self.open.items() if who in self.jobs}
         self._go()
@@ -177,6 +167,14 @@ class Stage:
         self.head[12] = self.question
         self._post(TWIN_GO)  # and says when it has understood: until then nothing here may be overwritten
 
+    def errand(self, number=0, thing=0, at=(0, 0, 0)):
+        """From the next press on the player is wanted somewhere else than the game wants it: at a thing (its number), or at a place. 0: no more"""
+        self.head[14:19] = number, thing, *at
+
+    @property
+    def frame(self):
+        return self._frame
+
     def _ask(self, what, copies, idea=None, fixed=(), aside=False, gone=0, own=()):
         n = len(PAD)
         self.head[13] = len(own)
@@ -198,10 +196,11 @@ class Stage:
         return self._plan[1:4].copy(), self._plan[5 : 5 + AHEAD * len(PAD)].reshape(AHEAD, len(PAD)).copy(), self.tried()
 
     def tried(self):
-        """Every way the last thought tried -> worth (S), pads (S, AHEAD, 18), what had come of it after each stretch (S, AHEAD/SEG, AFTER): way made x y z, metres closer, gained, hurt, died, small good things"""
+        """Every way the last thought tried -> worth (S), pads (S, AHEAD, 18), what had come of it after each stretch (S, AHEAD/SEG, AFTER): way made x y z, metres closer, gained, hurt, died, small good things, how well one saw where to next; how far to the right the view had turned at every decision and at the end (S, AHEAD+1), radians"""
         n, m = int(self._plan[4]), 1 + AHEAD * len(PAD)
         a = np.frombuffer(self.mem, np.float32, n * SLOT, KIDS).reshape(n, SLOT)
-        return a[:, 0].copy(), a[:, 1:m].reshape(n, AHEAD, len(PAD)).copy(), a[:, m : m + AFTER * AHEAD // SEG].reshape(n, AHEAD // SEG, AFTER).copy()
+        e = m + AFTER * AHEAD // SEG
+        return a[:, 0].copy(), a[:, 1:m].reshape(n, AHEAD, len(PAD)).copy(), a[:, m:e].reshape(n, AHEAD // SEG, AFTER).copy(), a[:, e : e + AHEAD + 1].copy()
 
     def step(self, pad, copies=0, idea=None, limit=60.0):
         self.press(pad, copies, idea)
@@ -237,6 +236,11 @@ class Stage:
         """What the things in sight are called, by the number `kind` they have in truth"""
         n = int.from_bytes(self.mem[NAMES : NAMES + 4], "little")
         return json.loads(self.mem[NAMES + 4 : NAMES + 4 + n]) if 0 < n < 8000 else {}
+
+    def stock(self):
+        """What else out of the library is in sight, once a second: (its name's number as in names(), 0, where (3), size (3)) for each"""
+        a = np.frombuffer(self.mem, np.float32, 512, STOCK)
+        return a[8 : 8 + 8 * int(a[0])].reshape(-1, 8).copy()
 
     def now(self):
         t = self._truth

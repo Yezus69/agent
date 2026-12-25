@@ -1,0 +1,21 @@
+[gd_resource type="ShaderMaterial" load_steps=2 format=3]
+
+[sub_resource type="Shader" id="Shader_pool"]
+code = "shader_type spatial;
+render_mode cull_disabled;
+varying vec2 xy;
+void vertex(){
+	xy=VERTEX.xz;
+	VERTEX.y+=.095*sin(xy.x*1.4+TIME)*cos(xy.y+TIME);
+}
+void fragment(){
+	vec2 u=xy*.4;
+	float v=sin(u.x*2.1+TIME+cos(u.y*3.))+sin(u.y*2.6+TIME*.73+cos(u.x*3.));
+	ALBEDO=mix(vec3(.012,.32,.64),vec3(.032,.91,.98),.42+.25*v);
+	float foam=smoothstep(.07,.0,abs(v-.61));
+	EMISSION=vec3(.36,.62,.74)*foam;
+	ROUGHNESS=.22;
+	ALPHA=.74;
+}" 
+[resource]
+shader = SubResource("Shader_pool")

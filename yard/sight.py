@@ -36,7 +36,7 @@ class Retina(nn.Module):
         self.net.requires_grad_(False)
         self.register_buffer("mean", torch.tensor((0.485, 0.456, 0.406), device=device).view(1, 3, 1, 1), persistent=False)
         self.register_buffer("std", torch.tensor((0.229, 0.224, 0.225), device=device).view(1, 3, 1, 1), persistent=False)
-        self.turns = None
+        self.turns = self._pieces = None
 
     @torch.inference_mode()
     def layers(self, rgb):
@@ -51,9 +51,23 @@ class Retina(nn.Module):
             skip = o[0].shape[1] - self.grid[0] * self.grid[1]
             return [o[i][:, skip:] for i in (3, 6, 9, 12)]
 
+    def straight(self, rgb):
+        """layers() without the model's own wrapping, so that it can become one piece with what comes after it"""
+        if self.kind.startswith("da3"):
+            return self.layers(rgb)
+        x = ((rgb.permute(0, 3, 1, 2).float() / 255 - self.mean) / self.std).to(torch.bfloat16)
+        out, at = [], self.net.rope_embeddings(x)
+        x = self.net.embeddings(x)
+        skip = x.shape[1] - self.grid[0] * self.grid[1]
+        for i, layer in enumerate(self.net.model.layer):
+            x = layer(x, position_embeddings=at)
+            if i % 3 == 2:
+                out.append(x[:, skip:])
+        return out
+
     def compile(self):
         """Quicker, for one fixed number of pictures at a time."""
-        self.net.compile(dynamic=False)
+        self._pieces = torch.compile(lambda rgb: self.pack(self.straight(rgb), rgb), dynamic=False)
 
     @torch.inference_mode()
     def fit(self, rgb):
@@ -72,7 +86,10 @@ class Retina(nn.Module):
     @torch.inference_mode()
     def forward(self, rgb):
         """(n,240,320,3) uint8 -> (n, patches, keep + PIX) half precision: what each patch is, then its grey pixels, for fine motion"""
-        z, grey = self.layers(rgb), rgb.float().mean(-1)[:, None]
+        return self._pieces(rgb) if self._pieces else self.pack(self.layers(rgb), rgb)
+
+    def pack(self, z, rgb):
+        grey = rgb.float().mean(-1)[:, None]
         grey = (grey - grey.mean((-1, -2), keepdim=True)) / (grey.std((-1, -2), keepdim=True) + 8)
         if grey.shape[-2:] != (size := (self.grid[0] * 16, self.grid[1] * 16)):
             grey = F.interpolate(grey, size, mode="bilinear", align_corners=False)
@@ -203,6 +220,10 @@ class Heads(nn.Module):
         if tq is not None:
             q = spin(q, tq)
         k, v, lead = k.to(q.dtype), v.to(q.dtype), q.shape[:-3]
+        if q.shape[-2] * k.shape[-2] <= 4096:  # few ask few, but thousands of times over: straight on is quicker than the ways made for long lists
+            a = q @ k.transpose(-1, -2) / math.sqrt(q.shape[-1])
+            a = (a if mask is None else a.masked_fill(~mask, -1e4)).softmax(-1, dtype=torch.float32).to(v.dtype)
+            return self.o((a @ v).transpose(-2, -3).flatten(-2))
         if len(lead) == 2:  # the fast ways know four sides only
             mask = mask.expand(*lead, 1, q.shape[-2], k.shape[-2]).flatten(0, 1)
             q, k, v = q.flatten(0, 1), k.flatten(0, 1), v.flatten(0, 1)
@@ -450,10 +471,12 @@ class Sight:
             retina.turns = [tuple(a.to(self.dev) for a in q) for q in ck["turns"]]
         self.core, self.retina, d, h, P = core.to(self.dev).eval(), retina, core.d, core.cfg["h"], core.grid[0] * core.grid[1]
         f = lambda *s, t=torch.float32: torch.zeros(*s, device=self.dev, dtype=t)
-        self.rings = [[f(len(b), n, s, h, span, d // h, t=torch.bfloat16) for _ in range(2)] for b, s in ((core.own, REG), (core.marks, k))]
+        self.rings = [[[f(n, s, h, span, d // h, t=torch.bfloat16) for _ in b] for _ in range(2)] for b, s in ((core.own, REG), (core.marks, k))]  # one for every layer: what is written into a part of one is copied as a whole
         R = AGO + 1
         self.was = f(n, P, 64), f(n, 120, 160), f(n, P), f(n, 3)  # look, fine look, how far, tilt of the picture before
-        self.glance = torch.compile(self._glance, mode="reduce-overhead", dynamic=False) if fast else self._glance
+        self.whole = torch.compile(self._whole, mode="reduce-overhead", dynamic=False) if fast else self._whole
+        if fast:
+            [torch._dynamo.mark_static_address(x) for ring in self.rings[0] for x in ring]
         self.views, self.names, self.fars, self.tilts, self.scales, self.ways, self.yaws = f(R, n, P, d, t=torch.bfloat16), f(R, n, P, 64), f(R, n, P), f(R, n, 4), f(R, n), f(R, n, 3), f(R, n)
         self.birth, self.t, self.new = f(n, t=torch.long), -1, torch.ones(n, dtype=torch.bool, device=self.dev)
         self.todo, self.last = np.zeros((n, k, 4), np.float32), None
@@ -467,23 +490,25 @@ class Sight:
 
     def look(self, rgb, pads=None):
         """Take in the next picture. Pointing that belongs to it is given afterwards, so where the marks are is worked out when asked for."""
-        rgb = torch.as_tensor(np.ascontiguousarray(rgb) if isinstance(rgb, np.ndarray) else rgb).to(self.dev)
-        self.see(self.retina(rgb), pads)
+        self.see(torch.as_tensor(np.ascontiguousarray(rgb) if isinstance(rgb, np.ndarray) else rgb).to(self.dev), pads)
 
     def _glance(self, z, first, *was):
         """The new picture by itself, and against the one before it (in a new life there is none: then against itself)"""
         v, names, *now = self.core.view(z)
         return v, names, *now, *self.core.moved(v, *now, *(torch.where(first.view(-1, *[1] * (a.ndim - 1)), a, b) for a, b in zip(now, was)))
 
-    def _take(self, ring):
-        def take(i, k, v):
-            ring[0][i, :, :, :, self.at], ring[1][i, :, :, :, self.at] = k[..., 0, :], v[..., 0, :]
-            return ring[0][i], ring[1][i]
+    def _take(self, ring, at):
+        return lambda i, k, v: (ring[0][i].index_copy_(3, at, k), ring[1][i].index_copy_(3, at, v))
 
-        return take
+    def _whole(self, rgb, first, pads, at, when, mask, *was):
+        """A look in one piece: what the picture shows, by itself and against the one before, and what the body feels of it"""
+        z = self.retina.pack(self.retina.straight(rgb), rgb)
+        v, names, *now, ctx, way, fit = self._glance(z, first, *was)
+        return z, v, names, now, ctx, fit, *self.core.feel(pads[:, None], ctx, now[3][:, None], way[:, None], when, when, mask, self._take(self.rings[0], at))
 
     @torch.inference_mode()
-    def see(self, z, pads=None):
+    def see(self, rgb, pads=None):
+        """The next picture (n,240,320,3) and what was pressed while it came about -> what each of its patches is"""
         self.t += 1
         t, R = self.t, AGO + 1
         self.birth = torch.where(self.new, t, self.birth)
@@ -491,21 +516,21 @@ class Sight:
         first = self.new.clone()
         self.new[:] = False
         pads = torch.zeros(self.n, 5, device=self.dev) if pads is None else torch.as_tensor(pads, dtype=torch.float32).to(self.dev)
-        self.at = t % self.span
+        when = torch.full((1,), t, device=self.dev)
+        self.at = when % self.span
         ticks = t - (self.at - torch.arange(self.span, device=self.dev)) % self.span  # which tick each place of the ring holds
-        when = torch.tensor([t], device=self.dev)
         self.times = when, when, (ticks[None] >= self.birth[:, None])[:, None, None, None]
         with torch.autocast("cuda", torch.bfloat16):
-            v, names, *now, self.ctx, way, self.fit = (a.clone() for a in self.glance(z, first, *self.was)) if self.fast else self.glance(z, first, *self.was)
-            far, lens = now[2:]
-            self.views[t % R], self.names[t % R], self.fars[t % R], self.was = v, names, far, now
-            self.me, o = self.core.feel(pads[:, None], self.ctx, lens[:, None], way[:, None], *self.times, self._take(self.rings[0]))
+            out = self.whole(rgb, first, pads, self.at, when, self.times[2], *self.was)
+        z, v, names, self.was, self.ctx, self.fit, self.me, o = torch.utils._pytree.tree_map(torch.clone, out) if self.fast else out  # what was compiled writes over it the next time
+        self.views[t % R], self.names[t % R], self.fars[t % R] = v, names, self.was[2]
         self.own = {k: a[:, 0].float() for k, a in o.items()}
         turn, step = SINH(self.own["turn"], 0.02) * ~first, SINH(self.own["step"], 0.1) * ~first[:, None]
         yaw = self.yaws[(t - 1) % R] * ~first + turn
         self.yaws[t % R], self.ways[t % R] = yaw, self.ways[(t - 1) % R] * ~first[:, None] + swing(step, -yaw)
         self.tilts[t % R], self.scales[t % R] = self.own["tilt"], self.own["scale"]
         self.todo[:], self.last = 0, None
+        return z
 
     @torch.inference_mode()
     def think(self):
@@ -524,7 +549,7 @@ class Sight:
             base = swing(self.world - self.ways[t % R][:, None], self.yaws[t % R][:, None])
             base = torch.where(age[..., None] < 0, torch.ones_like(base), base)
             o = self.core.follow(self.held[:, None], self.name[:, None], age[:, None], base[:, None], (self.yaws[t % R][:, None] - self.aim)[:, None], self.me, self.own["tilt"][:, None], SINH(self.own["feet"])[:, None], self.ctx, self.names[t % R],
-                                 self.fars[t % R] + self.own["scale"][:, None], *self.times, self._take(self.rings[1]))
+                                 self.fars[t % R] + self.own["scale"][:, None], *self.times, self._take(self.rings[1], self.at))
         self.last = dict(self.own, base=base, **{k: v[:, 0].float() for k, v in o.items() if k != "scores"})
         return self.last
 

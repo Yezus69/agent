@@ -45,7 +45,7 @@ def run(i, lives, a, card, q):
     torch.manual_seed(i)
     games = a.games.split(",")
     want, got = len(lives), []
-    c = crowd.Crowd(games, min(a.each, want), f"cuda:{card}", a.eyes, card=card, seed=i, share=float(a.by == "teacher"), log=str(a.out.with_suffix(f".{i}.log")), learn=a.by == "teacher", by="pupil" if a.by == "teacher" else a.by, blind=a.blind, lives=list(lives), loose=a.loose, room=a.home, ponder=a.ponder, much=a.much, told=dict(nothing=(0, 0), goal=(1, 0), next=(0, 1), both=(1, 1))[a.told])
+    c = crowd.Crowd(games, min(a.each, want), f"cuda:{card}", a.eyes, card=card, seed=i, share=float(a.by == "teacher"), log=str(a.out.with_suffix(f".{i}.log")), learn=a.by == "teacher", by="pupil" if a.by == "teacher" else a.by, blind=a.blind, lives=list(lives), loose=a.loose, room=a.home, much=a.much, told=dict(nothing=(0, 0), goal=(1, 0), next=(0, 1), both=(1, 1))[a.told])
     if not a.empty and a.by in ("pupil", "teacher"):
         c.load(a.brain)
     films, seen = {}, set()
@@ -81,7 +81,6 @@ if __name__ == "__main__":
     p.add_argument("--each", type=int, default=24)
     p.add_argument("--cards", default="0,1")
     p.add_argument("--loose", type=float, default=0.0)
-    p.add_argument("--ponder", type=int, default=0, help="how many ways to try out in the head before every press")
     p.add_argument("--told", default="nothing", choices=["nothing", "goal", "next", "both"], help="with a grown-up beside it who points at the goal, at the next step, or at both: what is missing then is not knowing where to")
     p.add_argument("--much", type=float, default=0.0, help="disguised games, see yard/guise.py")
     p.add_argument("--films", action="store_true", help="one of each game")
@@ -116,7 +115,7 @@ if __name__ == "__main__":
     out["all"] = {k: round(float(np.mean([v[k] for v in out.values()])), 3) for k in ("steer", "toward", "progress", "won", "hurt", "deaths")}
     if "trace" in got[0]:
         np.savez_compressed(a.out.with_suffix(".npz"), **{f"{d['game']}_{d['seed']}": d.pop("trace") for d in got})  # truth 0-63 and the pad at every tenth of a second
-    json.dump(dict(brain=a.brain, by=a.by, blind=a.blind, empty=a.empty, hard=a.hard, loose=a.loose, ponder=a.ponder, told=a.told, much=a.much, minutes=a.minutes, games=out, lives=got), open(a.out, "w"), indent=1)
+    json.dump(dict(brain=a.brain, by=a.by, blind=a.blind, empty=a.empty, hard=a.hard, loose=a.loose, told=a.told, much=a.much, minutes=a.minutes, games=out, lives=got), open(a.out, "w"), indent=1)
     for g, v in out.items():
         print(f"{g:18s} {v}")
     print(f"({time.time() - t0:.0f} s)")

@@ -1,5 +1,5 @@
 """A brain from the practice games, dropped cold into a real game: pictures in, gamepad out, by the clock, with nothing but the booklet.
-python -m yard.cold brain.pt out/ --bodies 24 --minutes 4 [--ponder 48] [--blind | --empty | --by forward | --by chance]
+python -m yard.cold brain.pt out/ --bodies 24 --minutes 4 [--blind | --empty | --by forward | --by chance]
 The game's memory is read by the examiner only: to say afterwards how far each body came. The first two seconds are pressed by chance, for everybody."""
 import argparse
 import json
@@ -30,7 +30,7 @@ class Sm64:
 
         self.cells, self.names = cont_to_stick_cells, SM64_ACTION_BUTTONS
         self.game = ShardedFleet(n, folder, seed, max(1, n // 4), gpus=(card,), prefix=(15, 25), buttons=SM64_ACTION_BUTTONS)
-        self.turned, self.been = np.zeros(n, bool), [dict(rooms=[], stars=0, deaths=0, was=None) for _ in range(n)]
+        self.turned, self.been = np.zeros(n, bool), [dict(rooms=[], stars=0) for _ in range(n)]
         self.rows = []  # for the examiner: room, place, what he does, health, stars and the stick at every tenth of a second
 
     def first(self):
@@ -50,10 +50,10 @@ class Sm64:
         T = self.game.telem()
         self.rows.append(np.stack([*(T[k].astype(np.float64) for k in ("level", "area", "x", "y", "z", "action", "health", "stars")), pads[:, 0], pads[:, 1]], 1))
         for b, x in zip(self.been, T):
-            room, dead = (int(x["level"]), int(x["area"])), int(x["health"]) < 0x100
+            room = int(x["level"]), int(x["area"])
             if not b["rooms"] or b["rooms"][-1][0] != room:
                 b["rooms"].append((room, t))
-            b["stars"], b["deaths"], b["was"] = max(b["stars"], int(x["stars"])), b["deaths"] + (dead and b["was"] is False), dead
+            b["stars"] = max(b["stars"], int(x["stars"]))
 
     def told(self):
         """How far each came, and when: the bridge, the end of the talk there, the castle, the first world behind a painting, the first star. steer: as in yard/score.py, toward the next of these places"""
@@ -64,7 +64,12 @@ class Sm64:
             first = lambda m: float(m.argmax()) / 10 if m.any() else None
             on = first(bridge)
             free = None if on is None else first((np.arange(len(r)) / 10 > on + 2) & ~talk)
-            told = dict(bridge=on, talked=free, castle=first(level == 6), world=first(~np.isin(level, (6, 16, 26))), star=first(stars > stars[0]), stood=float(talk.sum()) / 10, stars=b["stars"], deaths=b["deaths"], way=[(list(q), t) for q, t in b["rooms"]][:40])
+            told = dict(bridge=on, talked=free, castle=first(level == 6), world=first(~np.isin(level, (6, 16, 26))), star=first(stars > stars[0]), stood=float(talk.sum()) / 10, stars=b["stars"], way=[(list(q), t) for q, t in b["rooms"]][:40])
+            dead = (health < 0x100) & (act != 0)  # behind a painting both are nought for two seconds, until the world is there
+            for k in np.flatnonzero(np.diff(level * 10 + area)):  # while a room is laid out the numbers say nothing
+                dead[max(0, k - 3) : k + 6] = False
+            died = np.flatnonzero(np.diff(dead[5:].astype(int)) > 0) + 6
+            told.update(deaths=len(died), first_death=float(died[0]) / 10 if len(died) else None)
             goal = np.where((level == 16)[:, None], np.where((z < -170)[:, None], (0, -3155), (0, -177)), np.where((np.hypot(x + 3122, z + 793) < 480)[:, None], (-5222, -154), (-3122, -793)))
             here, go = np.stack([x, z], 1), np.stack([np.diff(x), np.diff(z)], 1)
             to, flat = goal[:-1] - here[:-1], np.hypot(*go.T)
@@ -75,12 +80,19 @@ class Sm64:
         return out
 
 
+def came(told):
+    """How many bodies came so far, the middle time in seconds, and how many of them before they ever died: who dies outside the castle is put back on the bridge, so to die is a way to get there"""
+    at = lambda k: [x[k] for x in told if x[k] is not None]
+    return {k: [len(at(k)), round(float(np.median(at(k) or [0]))), sum(x[k] is not None and x[k] < (x["first_death"] or 1e9) for x in told)] for k in ("bridge", "talked", "castle", "world", "star")}
+
+
 class Running(threading.Thread):
     """The game goes on by the clock, whoever plays it: every tenth of a second it takes what is on the gamepad then, and shows its next picture. It waits for nobody."""
 
     def __init__(self, game, n, ticks):
         super().__init__(daemon=True)
         self.game, self.ticks, self.pads, self.late, self.lasted = game, ticks, np.zeros((n, 4 + NB), np.float32), [], 1.0
+        self.pressed = []  # what was on the gamepad from every picture to the next
         self.now, self.new = (game.first(), 0, time.perf_counter()), threading.Condition()
 
     def run(self):
@@ -91,6 +103,7 @@ class Running(threading.Thread):
             self.late.append(time.perf_counter() - clock)
             clock = max(clock, time.perf_counter() - 0.1)
             pads = self.pads
+            self.pressed.append(pads)
             rgb = self.game.press(pads)
             self.game.note(t, pads)
             with self.new:
@@ -123,13 +136,12 @@ def main(a):
     torch.set_num_threads(2)
     torch.manual_seed(a.seed)
     dev, n = f"cuda:{a.card}", a.bodies
-    brain = Brain()
+    P = Player(a.eyes, Brain(), n, dev, fast=True)
     if not a.empty:
-        brain.take(torch.load(a.brain, map_location="cpu", weights_only=False)["brain"])
-    P = Player(a.eyes, brain, n, dev, fast=True)
+        P.take(a.brain)
     for _ in range(6):  # the first looks are slow: before the game begins
         P.act(np.zeros((n, 240, 320, 3), np.uint8))
-        P.ponder(a.ponder) if a.ponder else P.decide()
+        P.decide()
     game, dice, r = Sm64(n, a.out / "sims", a.seed, a.card), torch.Generator(device=dev).manual_seed(a.seed), np.random.default_rng(a.seed)
     signs = Signs(dev)
     [P.begin(i, *booklet(game.book, signs.read)) for i in range(n)]
@@ -146,7 +158,7 @@ def main(a):
             if t % 10 == 0:
                 signs.look(rgb, range(n))
         P.act(np.zeros_like(rgb) if a.blind else rgb)
-        do = (P.ponder(a.ponder) if a.ponder else P.decide(dice, a.loose)).cpu().numpy()
+        do = P.decide(dice, a.loose).cpu().numpy()
         if a.by == "chance" or t < 20:  # no brain at all: ways and buttons by chance, kept up for a while
             do = np.where(r.random((n, 1)) < 0.15, np.concatenate([(lambda w: np.stack([np.sin(w), np.cos(w)], 1))(r.uniform(0, 2 * np.pi, n)), np.zeros((n, 2)), (r.random((n, NB)) < 0.15) * P.used.cpu().numpy()], 1), pend).astype(np.float32)
         elif a.by == "forward":  # runs on and jumps, without looking
@@ -160,8 +172,7 @@ def main(a):
     [f.release() for f in films]
     game.game.close()
     np.savez_compressed(a.out / "rows.npz", rows=np.stack(game.rows, 1).astype(np.float64))
-    came = {k: [sum(x[k] is not None for x in told), round(float(np.median([x[k] for x in told if x[k] is not None] or [0])))] for k in ("bridge", "talked", "castle", "world", "star")}  # how many bodies came so far, and the middle time in seconds
-    all_ = dict(brain=str(a.brain), by=a.by, blind=a.blind, empty=a.empty, ponder=a.ponder, loose=a.loose, bodies=n, minutes=a.minutes, **came, stars=sum(x["stars"] for x in told), steer=round(sum(x["toward"] for x in told) / max(1, sum(x["walked"] for x in told)), 3), stood=round(float(np.mean([x["stood"] for x in told]))), deaths=sum(x["deaths"] for x in told), ms=[round(1000 * float(np.quantile(took, q))) for q in (0.5, 0.95, 0.99)], pictures_missed=round(missed / max(1, seen + 1), 3), game_late=round(float(np.mean(np.array(run.late) > 0.02)), 3), hz=round(len(run.late) / run.lasted, 2))
+    all_ = dict(brain=str(a.brain), by=a.by, blind=a.blind, empty=a.empty, loose=a.loose, bodies=n, minutes=a.minutes, **came(told), stars=sum(x["stars"] for x in told), steer=round(sum(x["toward"] for x in told) / max(1, sum(x["walked"] for x in told)), 3), stood=round(float(np.mean([x["stood"] for x in told]))), deaths=sum(x["deaths"] for x in told), ms=[round(1000 * float(np.quantile(took, q))) for q in (0.5, 0.95, 0.99)], pictures_missed=round(missed / max(1, seen + 1), 3), game_late=round(float(np.mean(np.array(run.late) > 0.02)), 3), hz=round(len(run.late) / run.lasted, 2))
     json.dump(dict(all_, lives=told), open(a.out / "told.json", "w"))
     print(json.dumps(all_))
 
@@ -172,7 +183,6 @@ if __name__ == "__main__":
     p.add_argument("out", type=Path)
     p.add_argument("--bodies", type=int, default=8)
     p.add_argument("--minutes", type=float, default=5)
-    p.add_argument("--ponder", type=int, default=0)
     p.add_argument("--loose", type=float, default=0.0)
     p.add_argument("--blind", action="store_true", help="a black picture")
     p.add_argument("--empty", action="store_true", help="weights that learned nothing")

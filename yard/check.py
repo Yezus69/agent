@@ -20,11 +20,11 @@ FORBIDDEN = {r"\bThread\b|WorkerThreadPool|load_threaded": "threads", r"\bOS\.(e
              r"FileAccess\.open\([^)]*WRITE|DirAccess\.(remove|rename|make_dir)": "writing files", r"VisibleOnScreen(Notifier|Enabler)3D|get_texture\(\)\.get_image": "deciding from the picture", r"\bGDExtension\b|\.gdextension": "foreign programs"}
 
 
-def alone(room, game, seed, hard, minutes, by="teacher", copies=14, clock=900, engine="yardgodot"):
+def alone(room, game, seed, hard, minutes, by="teacher", copies=14, clock=900, engine="yardgodot", extra=()):
     """Played without pictures in one process -> what happened. clock: seconds by the clock on the wall it may take"""
     t = time.time()
     try:
-        p = subprocess.run([str(RUNS / "bin" / engine), "--headless", "--fixed-fps", "10", "--path", str(room), "--", "--role=solo", f"--game={game}", f"--seed={seed}", f"--hard={hard}", f"--minutes={minutes}", f"--by={by}", f"--copies={copies}", "--hold=4", f"--clock={clock}"], env=dict(os.environ, **PAGES), capture_output=True, text=True, timeout=clock + 120, stdin=subprocess.DEVNULL)
+        p = subprocess.run([str(RUNS / "bin" / engine), "--headless", "--fixed-fps", "10", "--path", str(room), "--", "--role=solo", f"--game={game}", f"--seed={seed}", f"--hard={hard}", f"--minutes={minutes}", f"--by={by}", f"--copies={copies}", "--hold=4", f"--clock={clock}", *extra], env=dict(os.environ, **PAGES), capture_output=True, text=True, timeout=clock + 120, stdin=subprocess.DEVNULL)
         text = p.stdout + p.stderr
     except subprocess.TimeoutExpired as e:
         text = ((e.stdout or b"") + (e.stderr or b"")).decode(errors="replace")

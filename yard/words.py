@@ -54,5 +54,5 @@ def booklet(about, read=read):
     means, used, does = torch.zeros(len(BUTTONS), WORDS), torch.zeros(len(BUTTONS)), {k: v for k, v in about.get("buttons", {}).items() if k in BUTTONS}
     for k, x in zip(does, read(list(does.values())) if does else []):
         i = BUTTONS.index(k)
-        means[i], used[i] = meaning(x), 1
+        means[i], used[i] = meaning(x) if len(x) else 0, 1
     return words, there, means, used

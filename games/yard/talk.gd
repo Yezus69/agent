@@ -48,8 +48,14 @@ func new_life(seed_: int, chance: float) -> void:
 		due.append(c.randi_range(1, 25))
 	var at := 0
 	while at < 9000:
-		at += c.randi_range(300, 1500)
+		at += c.randi_range(100, 600)
 		due.append(at)
+
+
+## Every talk looks and reads differently.
+func _dress() -> void:
+	for n in get_children():
+		n.free()
 	slow = 0.0 if c.randf() < 0.5 else c.randf_range(2.0, 6.0)
 	var dark := c.randf() < 0.6
 	var tint := Color.from_hsv(c.randf(), c.randf_range(0.0, 0.6), 0.16 if dark else 0.93, [1.0, 0.85, 0.65][c.randi() % 3])
@@ -86,9 +92,10 @@ func new_life(seed_: int, chance: float) -> void:
 
 func _open() -> void:
 	var all: PackedStringArray = str(y.card.get("manual", "Go on.")).replace("! ", ". ").replace("? ", ". ").split(". ", false)
+	_dress()
 	pages = []
 	var from := c.randi() % all.size()
-	for i in [1, 1, 2, 2, 3][c.randi() % 5]:
+	for i in [1, 1, 2, 2, 3, 5][c.randi() % 6]:
 		pages.append(all[(from + i) % all.size()] + ".")
 	picks = PICKS[c.randi() % PICKS.size()] if c.randf() < 0.2 else []
 	pick = 0
@@ -117,7 +124,7 @@ func step(p: PackedFloat32Array) -> PackedFloat32Array:
 		if due and y.step >= due[0]:
 			due.pop_front()
 			word = true
-		if not word or panel == null or y.ended or y.get_tree().paused or not is_instance_valid(y.me):
+		if not word or due.is_empty() or y.ended or y.get_tree().paused or not is_instance_valid(y.me):
 			return p
 		_open()
 	waits += 1
@@ -125,6 +132,7 @@ func step(p: PackedFloat32Array) -> PackedFloat32Array:
 	var last := page == pages.size() - 1
 	letters = full.length() if slow == 0.0 else letters + slow
 	if yes and not held:
+		y.now.treat += 1.0  # to get on in a talk is worth something, even when its end is too far off for whoever looks only some moments ahead
 		if letters < full.length():
 			letters = full.length()
 		elif not last:
