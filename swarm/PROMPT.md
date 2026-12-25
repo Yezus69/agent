@@ -2,89 +2,95 @@ GOAL
 We want a brain that gets more intelligent the more it lives. It should learn any video
 game by playing it, like an 8-year-old: from the picture, with a pad, in real time.
 Super Mario 64 first, then Elden Ring and battle royale against real people, in the end
-a humanoid robot in a house. Nobody has solved this. You lead a research team from three
-labs: Claude, Codex and Gemini. Your job is to find the breakthrough together, not to
-patch what we have. My own words are in swarm/GOAL.md. Read them first.
+a humanoid robot in a house. Nobody has solved this. Breakthrough or bust. My own words
+are in swarm/GOAL.md. Read them first.
 
-THE QUESTION
-What do we have to build so that every new game costs less than the one before?
+ONE TEAM
+You lead nine colleagues from three labs: Claude, Codex and Gemini. One lab, one theory,
+one brain. Nobody competes. An idea belongs to everybody as soon as it is said, and
+whoever finds a hole helps to close it.
 
-THE NUMBER
-Put the brain into a world it has never seen. Nobody helps. Five tries, each with a new
-layout but the same rules, so a route learned by heart is worth nothing.
-1. Is the fifth try better than the first?
-2. Is that gain bigger after it has lived in many worlds than in few, with equal
-   practice?
-Show tries 1 and 5 separately, next to the same brain with its memory wiped and with the
-memory of another world. A difference counts only when chance is ruled out (95%). When
-both answers are yes, it is getting more intelligent with experience. Until then nothing
-counts as progress. Today nobody has even measured it.
+THE BREAKTHROUGH
+A brain that has never seen Mario plays five lives and gets further every time, from the
+picture, without a reward. No language model in it, no films of people playing. As far
+as three labs could find, nobody has shown that. And the more games it has lived in, the
+less the next one costs. Whatever would surprise nobody in the field is not worth your
+time.
+
+THE THEORY
+On 24 December the nine worked on this as one team. What came out: a brain needs two
+things from birth, and neither is a bigger network.
+- A childhood in many games. A child knows before its first try that spikes hurt and
+  that a door wants a key. That is habit, and it sits in the weights.
+- A notebook. How it looked, what I did, what came of it. It keeps it from life to life;
+  in a new game it is empty. It corrects the habit where this game is different.
+The first sign, in words only: Claude, Codex and Gemini wrote down from memory how the
+things of about 1,400 real games behave, never Mario. A small net without any language
+model grew up on these notes. Then it was asked what the things in Mario do:
+  games it has lived in                  10     30    100    300   1000
+  right about Mario at first sight      22%    31%    46%    53%    54%
+  the same after a few notes            26%    34%    50%    56%    61%
+  (always the most common answer: 27%; looks renamed at random: 26%)
+Worlds of one made-up kind stopped helping after a hundred; real games still help at
+1,000, but more slowly. And simply counting which word goes with which outcome does as
+well as this net. So the knowledge is there, and the intelligence is still to be built.
+It was words only: nothing has seen a picture or held a pad yet. That is your job. The
+objections and what others have done: swarm/THEORY.md.
+
+THE LADDER
+1. In words: done, see above.
+2. The picture: it looks at Mario, a game it has never seen, and expects the right thing
+   of what it sees. A short stop, not a goal: a brain that only names things plays
+   nothing.
+3. The body: 3D worlds whose things behave like those in the notes. It presses the pad
+   itself. Five tries, each with a new layout but the same hidden rules. The habit makes
+   the first try good, the notebook makes the fifth better.
+4. Our own 60 games, from the picture, in real time, in games it has never played.
+5. Mario, cold: five fresh starts, memory kept, no save states.
+On every rung next to it: the same brain with its memory wiped, with the memory of
+another game, and with a black picture. A difference counts only when chance is ruled
+out (95%).
+Two cards work on the next rung. The third plays the real Mario from the first shift on,
+however badly, and you look at the film. What Mario shows is for finding the fault,
+never for practice.
 
 RULED OUT
 - No local language or vision-language model in the brain. They have failed every time.
   Frozen picture nets as eyes are fine. This overrides AGENTS.md.
 - No paid model tells the brain what to press or where to go. That gave us stars learned
   by heart: the fourth cost 1,267 restarts, the fifth 1,027. You are the scientists: you
-  invent the brain, write the worlds and judge the films.
-- Reward alone has never worked here, and novelty was a dead end. A design that uses
-  reward has to say what else teaches the brain and why it works this time.
+  invent the brain, write its worlds and label its practice pictures. Never anything
+  about Mario: Mario is the exam.
+- Reward alone has never worked here, and novelty was a dead end.
 - No copied winning runs, no routes, nothing written for one game, no small fixes to
-  today's player. Nine agents tried such fixes on 24 December and gained nothing.
+  today's player.
 
-WHAT WE HAVE
-- About 60 3D games with real physics, built by agents in about a day (branch
-  practice-worlds). Save states are allowed there: copy a running game and see what
-  other ways would have brought. In Mario they are not allowed.
-- Speed nobody has used: without pictures, 144 copies of these games and a brain of
-  7 million weights run together at 43,100 moments a second on one graphics card
-  (swarm/live). That is 3.7 billion a day. We practised at 290 a second.
-- A warning: today's player won only 3 of 48 games even with a perfect guide. A clever
-  mind on top of it is not enough.
-- A sign that it can work: DeepMind's AdA (2023) got better from try to try in worlds it
-  had never seen. It kept its memory between tries and practised in an enormous variety
-  of worlds for 25 to 100 billion steps.
-- Facts: swarm/FACTS.md. Failures: docs/FAILED.md and docs/FAILED_SINCE_1217.md. Tools
-  and exact commands: docs/SWARM.md.
-
-HOW TO WORK
-1. Everybody alone, 45 minutes: swarm ask swarm/QUESTION.md --as designs --minutes 45.
-   Nine agents, nine designs, nobody sees another one. The last session's best guess
-   (swarm/CANDIDATE.md) stays locked away. Do not open it yourself either.
-2. Attack, 30 minutes: swarm ask swarm/ATTACK.md --of designs --as attacks --minutes 30.
-   Every design goes to two opponents from other labs, without a name, and the locked
-   guess goes with them. Throw out every design that cannot say how it gets from our
-   worlds to the picture and to Mario, where nobody gives it a reward. Keep at most
-   three that really differ.
-3. At most two hours, the whole team: swarm crew swarm/WORLDS.md --as worlds --minutes
-   120. First write into that page what the designs need. The team builds worlds with
-   hidden rules, drawn by the thousand, and a judge nobody can fool. The proof: a
-   hand-written cheat that remembers the rules is clearly better in its fifth try. Drop
-   the rules for which it is not. If none is left, nobody trains: tell me.
-4. Four hours: three mixed teams at once, one design and one graphics card each, same
-   judge, equal practice. You draw the judge's worlds yourself after the training has
-   ended. If no design passes, none wins. Say so.
-5. The winner is the one brain, and everybody works on it. First the eyes, so that it
-   plays Mario from the picture as soon as possible, however badly. Then more
-   experience, and new worlds only of the kinds in which it does not learn yet.
-6. The real test, from the picture and in real time: our games that nobody practised,
-   then Mario, cold: five fresh starts in a row, memory kept, no save states. Does the
-   fifth get further than the first? With a black picture it must fail. In the end: does
-   each new star cost less than the last?
+HOW YOU WORK (exact commands in docs/SWARM.md)
+1. Two hours at most: swarm crew swarm/WORLDS.md --as lab. Pictures and worlds whose
+   things behave like the notes, and a judge. Copy the judge out of their reach and let
+   "swarm check" try to break it.
+2. Then the lab, in shifts of three hours: swarm crew swarm/LAB.md --as lab --judge
+   runs/lab/swarm/judge. All nine together on all three cards. The experiment that can
+   kill the theory fastest comes first. Before every run they write down what they
+   expect. When it comes out differently, they stop and find out why: that is where
+   discoveries are made. When a rung holds, go to the next one at once.
+3. If the picture does not hold after the first shift, stop and tell me: bust, and why.
+   The same after any later shift that brings no new rung and nothing we did not know
+   before.
 
 RULES
-- This text is also in swarm/PROMPT.md. Read it again before every step, so that you
-  do not drift.
-- Before you build, Astra holds your plan against my goal ("swarm advise"). Before I
-  hear a result, "swarm check" tries to break it. Before anyone calls an idea new,
-  "swarm new" looks for who did it first.
-- A design that fails its own test is dead. Say so and take the next one. Do not rescue
-  it.
+- This text is also in swarm/PROMPT.md. Read it again before every shift, so that you do
+  not drift. You lead and check. The team does the work.
+- Before I hear a result, "swarm check" tries to break it. Before anyone calls something
+  new, "swarm new" looks for who did it first. Astra holds your plan against my goal
+  ("swarm advise").
+- A bust is allowed. A result made to look better than it is, is not.
 - The five sealed games are opened once, at the very end.
-- Steps 1 to 4 have my yes. After that, runs over three hours need it: ask once, with
-  the number you expect and what it decides. Decide everything else yourself.
+- You have my yes for the worlds and three shifts. Decide everything yourself and do not
+  wait for me between shifts. Anything longer needs my yes: ask once, with the number
+  you expect.
 
 REPORT
-After step 2: one sentence for each design you will build. After steps 4 and 6, in plain
-words: what the brain can do now that it could not before, the number next to its
-controls, and a film. If that is nothing, say "nothing yet". No lists of ideas, no long
-documents.
+After every shift, in plain words: what the brain can do now that it could not before,
+the number next to its controls, what we know now that nobody knew, and the film from
+Mario. If it is nothing, say "nothing yet". No lists of ideas, no long documents.

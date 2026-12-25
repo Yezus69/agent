@@ -12,4 +12,4 @@ Repeated by the session that leads with another seed and equal practice (1.4 to 
 
 `python voi.py voi 1000 1 40` (method, looks, rule books for each look, seconds). `rl` instead of `voi` learns from reward alone: in this small case it gets there too, with about twice the experiments and ten times the time.
 
-What it does not show: anything with a body, a picture, timing or a goal that has to be recognised.
+What it does not show: anything with a body, a picture, timing or a goal that has to be recognised. And it is the smallest world there is: ten worlds can simply be learned by heart in it. In the harder worlds of hidden machines that the nine built an hour later, a rise from 10 to 100 machines was small and from 100 to 1,000 there was none (2.21, 2.35, 2.34 wins of 5, two seeds; see swarm/THEORY.md). More of the same kind stops paying; what kind goes on paying is the open question.

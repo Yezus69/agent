@@ -4,14 +4,15 @@ For whoever builds the brain next. The goal, in the owner's words, is in `swarm/
 
 ## Which command when
 
-There is no brain yet that is worth mending, and the owner has ruled out small fixes to today's player (24 December, 18:20). What they want is a breakthrough by one team. So the work goes in this order, everything in the background:
+There is no brain yet that is worth mending, and the owner has ruled out small fixes to today's player (24 December, 18:20). What they want is a breakthrough by one team. The first three lines were done on 24 December: the theory is `swarm/THEORY.md`, the folder `lab` holds the table's work. **Begin with the fourth.** Everything in the background:
 
 ```bash
 cd /home/yezus/agent && swarm ask swarm/QUESTION.md --as designs --minutes 45        # everybody alone
 swarm ask swarm/ATTACK.md --of designs --as attacks --minutes 30                     # every design to two opponents
 swarm crew swarm/TABLE.md --as lab --cards 0,1,2 --minutes 30 --read runs/lab/swarm/designs runs/lab/swarm/attacks   # one table, one theory: out/THEORY.md
-swarm crew swarm/WORLDS.md --as lab --cards 0,1,2 --minutes 120                      # what the theory needs: worlds and a judge
+swarm crew swarm/WORLDS.md --as lab --cards 0,1,2 --minutes 120 --read runs/lab/swarm/sheet   # what the theory needs: pictures, worlds and a judge
 swarm crew swarm/LAB.md --as lab --cards 0,1,2 --minutes 180 --judge runs/lab/swarm/judge   # one lab, loop after loop
+swarm ask swarm/BOOKS.md --as books3 --minutes 8                                    # at any time beside it, no card needed: some hundred more real games, written down as things x acts -> what comes of it
 ```
 
 `ask`: everybody answers alone and begins somewhere else (the starting points at the end of the question); swarm/CANDIDATE.md is locked away; with `--of`, every design goes without its author's name to two opponents from other houses, and that last guess with them as one more. `crew`: a team works on one thing for hours in one common folder (`runs/lab/swarm/NAME/work`; what is handed in lies in `out/`), one agent of each house for one card, all nine for three. Heads live 45 minutes and hand over in writing; jobs run outside of them in a locked room, up to the memory and the cards the team has, and go on when a head ends. Before every run they write down what they expect. The same NAME goes on where it stopped, with its board, its page and its files: that is how the table becomes the lab. `swarm status NAME`, `swarm stop NAME`.

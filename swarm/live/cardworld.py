@@ -1,4 +1,5 @@
-"""How fast would a world be that lives on the graphics card? Boxes, gravity, jumping, things with hidden effects by look x manner, 64 rays; ten decisions a second, six steps of physics each."""
+"""How fast would a world be that lives on the graphics card? Boxes, gravity, jumping, things with hidden effects by look x manner, 64 rays; ten decisions a second, six steps of physics each.
+A speed test, not yet a world to learn in. The millimetre in step() keeps whoever stands on the ground from being pushed out sideways by a rounding error (found by the crew on 24 December: every body jumped up to 27 m)."""
 import sys,time,torch
 import os; sys.path.insert(0,os.path.dirname(os.path.abspath(__file__))); torch.set_float32_matmul_precision('high')
 D='cuda'
@@ -20,7 +21,7 @@ class Worlds:
             s.v[:,0]=go[:,0]; s.v[:,2]=go[:,1]; s.v[:,1]=(s.v[:,1]-20/60).clamp(min=-25)
             for ax in (0,2,1):
                 s.p[:,ax]+=s.v[:,ax]/60
-                q=(s.p[:,None]-s.c); o=s.h+s.half-q.abs(); t=(o>0).all(-1)&s.on
+                q=(s.p[:,None]-s.c); o=s.h+s.half-q.abs(); t=(o>1e-3).all(-1)&s.on
                 push=torch.where(t,o[...,ax]*torch.sign(q[...,ax]),0.); k=push.abs().argmax(1); m=push[s.i,k]
                 s.p[:,ax]+=m; hit|=t
                 if ax==1: ground=m>0; above|=t; s.v[:,1]=torch.where(m!=0,0.,s.v[:,1])
