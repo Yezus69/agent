@@ -1,0 +1,8 @@
+{
+  "body":   {"houses": ["claude", "codex"],  "share": 1, "angle": "The body. The last minute and its own earlier ways show how this body answers the stick and the buttons: how fast, how slippery, which button jumps, dashes or mounts. Make the brain read that off within seconds and use it, as a person does who is handed an unknown controller."},
+  "ground": {"houses": ["codex", "gemini"],  "share": 1, "angle": "The ground. Where the thumb does not get its way there is a wall, a ledge, a slope, water, something that moves. Make the brain tell from what it sees, from where it has stood and from its own earlier ways where a way will be stopped, turned aside or drop."},
+  "school": {"houses": ["gemini", "claude"], "share": 1, "angle": "The school. 41 games are few, and the brain learns them by heart. Change what it is taught and how, so that what it learns carries over to a game it has never seen: new games invented out of the old ones, games held back while learning, other losses, weights, sampling, sizes, several learners together."},
+  "rebel":  {"houses": ["codex", "claude"],  "share": 1, "angle": "Another way altogether. Doubt that a net which learns what a rule of thumb gets wrong is the right thing at all. What would somebody build who had never seen start.py: learning on the spot, remembering like cases, a simulator whose numbers are read off the past, many experts, another form of answer?"},
+  "alone_claude": {"houses": ["claude"], "share": 2, "alone": true, "angle": "The whole problem."},
+  "alone_codex":  {"houses": ["codex"],  "share": 2, "alone": true, "angle": "The whole problem."}
+}

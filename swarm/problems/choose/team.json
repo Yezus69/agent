@@ -1,0 +1,8 @@
+{
+  "meaning": {"houses": ["codex", "gemini"], "share": 2, "angle": "What things mean. Pretrained nets that have never seen these games say what lies where, one of them after reading the booklet; the booklet and the screen say in words what the buttons do. Work out from that what will do good, what will hurt and what will kill, in a game where nothing has the same shape or colour as in the lessons."},
+  "forks":   {"houses": ["codex", "claude"], "share": 2, "angle": "The school and its own short life. Every lesson is a fork: some sixteen ways from the very same place, and what each one brought. Find out how to teach from forks so that what is learned carries over to games never seen, and how the player learns on the spot from what it has tried in THIS game and what came of it."},
+  "alone_codex_1": {"houses": ["codex"],  "share": 1, "alone": true, "angle": "The whole problem."},
+  "alone_codex_2": {"houses": ["codex"],  "share": 1, "alone": true, "angle": "The whole problem."},
+  "alone_claude":  {"houses": ["claude"], "share": 1, "alone": true, "angle": "The whole problem."},
+  "alone_gemini":  {"houses": ["gemini"], "share": 1, "alone": true, "angle": "The whole problem."}
+}
