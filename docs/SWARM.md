@@ -4,18 +4,19 @@ For whoever builds the brain next. The goal, in the owner's words, is in `swarm/
 
 ## Which command when
 
-There is no brain yet that is worth mending, and the owner has ruled out small fixes to today's player (24 December, 18:20). So the work goes in this order, everything in the background:
+There is no brain yet that is worth mending, and the owner has ruled out small fixes to today's player (24 December, 18:20). What they want is a breakthrough by one team. So the work goes in this order, everything in the background:
 
 ```bash
-cd /home/yezus/agent && swarm ask swarm/QUESTION.md --as designs --minutes 45
-swarm ask swarm/ATTACK.md --of designs --as attacks --minutes 30
-swarm crew swarm/WORLDS.md --as worlds --minutes 120 --cards 0,1,2
-swarm crew A.md --as a --cards 0 --minutes 240 --read runs/lab/swarm/worlds/work/out   # at the same time B.md --as b --cards 1 and C.md --as c --cards 2
+cd /home/yezus/agent && swarm ask swarm/QUESTION.md --as designs --minutes 45        # everybody alone
+swarm ask swarm/ATTACK.md --of designs --as attacks --minutes 30                     # every design to two opponents
+swarm crew swarm/TABLE.md --as lab --cards 0,1,2 --minutes 30 --read runs/lab/swarm/designs runs/lab/swarm/attacks   # one table, one theory: out/THEORY.md
+swarm crew swarm/WORLDS.md --as lab --cards 0,1,2 --minutes 120                      # what the theory needs: worlds and a judge
+swarm crew swarm/LAB.md --as lab --cards 0,1,2 --minutes 180 --judge runs/lab/swarm/judge   # one lab, loop after loop
 ```
 
-A.md, B.md and C.md are written by the session that leads: the design with what survived the attack, the test that kills it, how much practice each gets (the same for all, copies counted), what the owner has ruled out, and that `out/` holds both brains, the one after few worlds and the one after many, ready for the judge. The session draws the numbers of the judge's worlds itself, after the training has ended, and runs the judge itself.
+`ask`: everybody answers alone and begins somewhere else (the starting points at the end of the question); swarm/CANDIDATE.md is locked away; with `--of`, every design goes without its author's name to two opponents from other houses, and that last guess with them as one more. `crew`: a team works on one thing for hours in one common folder (`runs/lab/swarm/NAME/work`; what is handed in lies in `out/`), one agent of each house for one card, all nine for three. Heads live 45 minutes and hand over in writing; jobs run outside of them in a locked room, up to the memory and the cards the team has, and go on when a head ends. Before every run they write down what they expect. The same NAME goes on where it stopped, with its board, its page and its files: that is how the table becomes the lab. `swarm status NAME`, `swarm stop NAME`.
 
-`ask`: everybody answers alone, swarm/CANDIDATE.md is locked away; with `--of`, every design goes without its author's name to two opponents from other houses, and that last guess with them as one more. `crew`: a mixed team builds and trains one thing of its own for hours in one common folder (`runs/lab/swarm/NAME/work`; what is handed in lies in `out/`). Heads live 45 minutes and hand over in writing; jobs run outside of them in a locked room, up to the memory and the card the team has, and go on when a head ends. `swarm status NAME`, `swarm stop NAME`. The same NAME goes on where it stopped.
+**The locked judge.** Before the first loop the session that leads copies `runs/lab/swarm/lab/work/out/judge` to `runs/lab/swarm/judge`, lets `swarm check` try to break it, and gives it to the crew with `--judge`. `./judge out/brain` then takes a copy of the brain and tries it in worlds drawn anew each time. Every answer is kept in `runs/lab/swarm/lab/judge.jsonl`; all of them count, not the best one. Before the owner hears a number the session that leads runs the judge once more itself.
 
 `swarm build`, below, comes back when there is **one new brain** to be made better: put it into a folder of its own under `swarm/problems/`.
 
@@ -62,7 +63,8 @@ Nine agents, three of each house, build **one** brain (`swarm/problems/play/brai
 | You have | Use |
 | --- | --- |
 | the beginning of research: nobody knows yet what to build | `swarm ask QUESTION.md --as NAME --minutes 45`, then `swarm ask ATTACK.md --of NAME`. One page each, no card |
-| something big that has to be built or trained first, or rival designs side by side | `swarm crew TASK.md --as NAME --cards 0 --minutes 240`: one team (one agent of each house), one folder, one card |
+| many ideas that have to become one | `swarm crew swarm/TABLE.md`: all at one table, one theory comes out |
+| something big that has to be built or trained, or a theory that has to be tested for hours | `swarm crew TASK.md --as NAME --cards 0 --minutes 240`: one team, one folder, its own cards |
 | a claim, a design, a long run about to start | `swarm check CLAIM.md --read PATH...`: three houses try to break it from the raw records, one reproduces what the other finds; 15 to 25 minutes, no card. It has found real faults every single time |
 | a plan for more than half an hour | `swarm advise PLAN.md --facts swarm/FACTS.md --read PATH...`: Astra writes its own plan from the owner's words first, then says what is wrong with yours |
 | an idea somebody calls new | `swarm new IDEA.md`: three houses look for the work that already did it. Of our first three ideas most had been done |

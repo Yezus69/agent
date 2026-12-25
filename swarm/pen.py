@@ -1,4 +1,4 @@
-"""What an agent of a crew has in its room: ./say ./board ./run ./halt. They only write into the common folder; crew.py, outside, does what they ask for."""
+"""What an agent of a crew has in its room: ./say ./board ./run ./halt ./judge. They only write into the common folder; crew.py, outside, does what they ask for."""
 import argparse
 import json
 import os
@@ -24,6 +24,13 @@ def tail(name, lines=30):
     return "\n".join(open(f, errors="replace").read()[-6000:].split("\n")[-lines:]) if os.path.exists(f) else ""
 
 
+def wait(name, stay):
+    t, done = time.time(), f"{JOBS}/{name}.done"
+    while stay and time.time() - t < 510 and not os.path.exists(done):
+        time.sleep(0.3)
+    print((tail(name) + "\n" + open(done).read()) if os.path.exists(done) else f"{name} goes on; output in jobs/{name}.log" + ("\n" + tail(name) if stay else ". You are woken when it ends"))
+
+
 if what == "say":
     if len(a) < 2 or a[0] not in (*team, "all"):
         sys.exit(f'./say WHO "text": WHO is one of {", ".join(team)}, or all. Everybody can read it; whoever it is addressed to is woken by it')
@@ -40,15 +47,22 @@ elif what == "halt":
     open(f"{JOBS}/{a[0]}.stop", "w").close()
 elif what == "run":
     p = argparse.ArgumentParser(prog="./run")
-    p.add_argument("--memory", default="12"), p.add_argument("--minutes", type=float, default=20), p.add_argument("--cards", type=int, default=1), p.add_argument("--wait", action="store_true")
+    p.add_argument("--memory", default="12"), p.add_argument("--minutes", type=float, default=20), p.add_argument("--cards", type=int, default=1), p.add_argument("--wait", action="store_true"), p.add_argument("--expect", default="")
     p.add_argument("name"), p.add_argument("command", nargs=argparse.REMAINDER)
     p = p.parse_args(a)
     if not re.fullmatch(r"[\w.-]+", p.name) or not p.command or os.path.exists(f"{JOBS}/{p.name}.json"):
-        sys.exit("./run [--memory 12] [--minutes 20] [--cards 1] [--wait] NAME COMMAND: every job needs a new name (letters, numbers, - and _) and a command")
+        sys.exit("./run [--memory 12] [--minutes 20] [--cards 1] [--wait] --expect TEXT NAME COMMAND: every job needs a new name (letters, numbers, - and _) and a command")
+    if p.cards and not p.expect.strip():
+        sys.exit('What do you expect to come out? --expect "..." comes before NAME, a number where there is one; "it runs" if it is only a trial. Whoever knows beforehand what they expect notices when something new turns up')
     with open(f"{JOBS}/.{p.name}", "w") as f:
-        json.dump(dict(who=me, command=p.command[0] if len(p.command) == 1 else shlex.join(p.command), memory=float(p.memory.upper().rstrip("GIB")), minutes=p.minutes, cards=p.cards), f)
+        json.dump(dict(who=me, command=p.command[0] if len(p.command) == 1 else shlex.join(p.command), memory=float(p.memory.upper().rstrip("GIB")), minutes=p.minutes, cards=p.cards, expect=" ".join(p.expect.split())), f)
     os.rename(f"{JOBS}/.{p.name}", f"{JOBS}/{p.name}.json")
-    t, done = time.time(), f"{JOBS}/{p.name}.done"
-    while p.wait and time.time() - t < 510 and not os.path.exists(done):
-        time.sleep(0.3)
-    print((tail(p.name) + "\n" + open(done).read()) if os.path.exists(done) else f"{p.name} goes on; output in jobs/{p.name}.log" + ("\n" + tail(p.name) if p.wait else ". You are woken when it ends"))
+    wait(p.name, p.wait)
+elif what == "judge":
+    if not a or not os.path.isdir(f"{work}/{a[0]}"):
+        sys.exit("./judge FOLDER: a folder inside the common one that holds a brain the way the judge wants it")
+    name = f"judge-{1 + sum(f.startswith('judge-') and f.endswith('.json') for f in os.listdir(JOBS))}"
+    with open(f"{JOBS}/.{name}", "w") as f:
+        json.dump(dict(who=me, judge=a[0].rstrip("/"), command="", memory=20, minutes=40, cards=1), f)
+    os.rename(f"{JOBS}/.{name}", f"{JOBS}/{name}.json")
+    wait(name, True)

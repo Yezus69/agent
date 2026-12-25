@@ -397,6 +397,51 @@ def a_crew_keeps_its_jobs_in_the_room_and_in_line():
         shutil.rmtree(work, ignore_errors=True)
 
 
+def the_locked_judge_answers_everybody_and_cannot_be_fooled_by_a_late_change():
+    """swarm crew --judge: it judges a copy made when it was asked, in worlds drawn anew, tells all, and keeps every answer; a run on a card without an expectation is refused"""
+    import subprocess
+    from .crew import HERE, Jobs
+    from .minds import REPO
+    home = REPO + f"/runs/lab/swarm/selftest-{os.getpid()}-j"
+    work, said = home + "/work", []
+    try:
+        for d in ("jobs", "out/brain", "tmp", ".seen"):
+            os.makedirs(f"{work}/{d}")
+        os.makedirs(home + "/J")
+        open(home + "/J/judge.py", "w").write("import sys, time\ntime.sleep(0.7)\nprint(open(sys.argv[1] + '/brain').read(), 'worlds', sys.argv[3])\n")
+        open(work + "/board.md", "w").close(), open(work + "/out/brain/brain", "w").write("first")
+        for n in (1, 2):
+            json.dump(dict(who="codex-1", judge="out/brain", command="", memory=4, minutes=1, cards=0), open(f"{work}/jobs/judge-{n}.json", "w"))
+        J, t = Jobs(work, [], 10, lambda who, text: said.append((who, text)), time.time() + 40, judge=home + "/J"), time.time()
+        while len(said) < 2 and time.time() - t < 30:
+            J.step(), time.sleep(0.05)
+            open(work + "/out/brain/brain", "w").write("changed")
+        J.close()
+        rows = [json.loads(l) for l in open(home + "/judge.jsonl")]
+        assert [w for w, _ in said] == ["all", "all"] and all("first worlds" in x for _, x in said), said
+        assert rows[0]["seed"] != rows[1]["seed"] and all(os.path.exists(r["copy"]) for r in rows), rows
+        pen = subprocess.run([sys.executable, HERE + "/pen.py", "run", "codex-1", work, "codex-1", "name", "echo 1"], capture_output=True, text=True)
+        assert pen.returncode and "expect" in pen.stderr and not os.path.exists(work + "/jobs/name.json"), pen
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def nobody_begins_where_another_does():
+    """swarm ask: the starting points at the end of a question are dealt out, one each"""
+    from . import ask as A
+    from .team import HERE
+    given, start, stop = {}, A.minds.start, A.minds.stop
+    A.minds.start, A.minds.stop = (lambda h, room, text, log, **k: given.update({room: text}) or type("P", (), dict(poll=lambda self: 0))()), (lambda p: None)
+    home = tempfile.mkdtemp()
+    try:
+        A.ask(HERE + "/QUESTION.md", [f"{h}-{k}" for h in ("claude", "codex", "gemini") for k in (1, 2, 3)], home, minutes=0.001)
+        begins = [t.split("**Where you begin.**")[1] for t in given.values()]
+        assert len(set(begins)) == 9 and not any("# Starting points" in t for t in given.values()), begins
+    finally:
+        A.minds.start, A.minds.stop = start, stop
+        shutil.rmtree(home, ignore_errors=True)
+
+
 if __name__ == "__main__":
     checks, bad = [f for f in list(globals().values()) if callable(f) and getattr(f, "__module__", "") == "__main__" and f.__name__ not in ("team", "part", "lived", "slip")], 0
     for f in checks:
