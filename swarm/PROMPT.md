@@ -1,3 +1,26 @@
+ADDED ON 24 DECEMBER, 21:15. This comes before everything below.
+The owner, word for word: "make sure next session is actually going to build the fucking
+brain we are after" "i want 120 stars in sm64 we want our agent to beat that game and
+other if brain is built properly"
+What follows from that, in the words of the session that wrote this prompt:
+- A shift delivers one brain that plays: picture in, pad out, ten times a second. Worlds,
+  judges, proofs and picture tests are tools. They are never the result.
+- The whole brain first, then always its weakest part: eyes, habit, notebook, choice,
+  legs. There is always one in out/brain, and it always plays the real Mario on one card.
+- Training starts as soon as something can be trained, not after the last proof.
+- Mario is counted in stars. 120 is the game beaten. After the five cold starts the brain
+  plays on, without save states, with the game's own save file, as a child would. What it
+  finds out there itself it keeps. What you see there never goes into its practice.
+- On the whole, each star has to cost less playing time than the ones before. That is the
+  sign that it gets more intelligent and does not just collect.
+- Its childhood has to hold what such games ask of a body: climb, jump over gaps, ride what
+  moves, swim, carry and throw, beat something big, collect all of a kind, race the clock,
+  find what is hidden, open doors that want a number. Count how many of these it can do.
+- If the picture fails in the first shift, say so plainly and change the eyes, but go on
+  building. This replaces the stop in point 3 of HOW YOU WORK. The time limits stay.
+- Every report begins with one line: stars in the real Mario, out of 120, and the film.
+- Then the same brain, unchanged, in the next game.
+
 GOAL
 We want a brain that gets more intelligent the more it lives. It should learn any video
 game by playing it, like an 8-year-old: from the picture, with a pad, in real time.

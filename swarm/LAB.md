@@ -1,4 +1,11 @@
-**Find out whether your theory is true, and make the number move.** The theory is out/THEORY.md, the pictures are out/pictures, the worlds are out/worlds, the judge is locked: ./judge. You are one lab: one theory, one brain, three cards.
+**Build the brain that beats Super Mario 64, all 120 stars, and then other games with the same brain.** That is what the owner wants (24 December, 21:05: "actually going to build the fucking brain we are after", "i want 120 stars in sm64"). What a shift hands in is out/brain: one brain that plays, picture in, pad out, ten times a second. Worlds, judges, proofs and picture tests are tools, never the result.
+
+- *The whole brain stands in the first hour*, however poor: eyes, habit, notebook, choice, legs. A part that is only a stand-in is named as one and replaced.
+- *Then always the weakest part.* Which one that is you find out in our own games, not by opinion: put a perfect one in its place (true senses, a guide that knows the rules, a body that does not slip) and see with which the brain gets furthest.
+- *One card always plays the real Mario*, and every report begins with the stars it has there, out of 120.
+- *Its childhood holds what such games ask of a body:* climb, jump over gaps, ride what moves, swim, carry and throw, beat something big, collect all of a kind, race the clock, find what is hidden, open doors that want a number. Count how many of these the brain can do in worlds it has never seen.
+
+The theory is out/THEORY.md, the pictures are out/pictures, the worlds are out/worlds, the judge is locked: ./judge. You are one lab: one theory, one brain, three cards.
 
 The number: a world never seen, five tries, each with a new layout but the same hidden rules. Is the fifth better than the first, and by more after 100 worlds than after 10, after 1,000 than after 100, with equal practice? Beside it the same brain with its memory wiped and with the memory of another world.
 
@@ -8,6 +15,7 @@ The number: a world never seen, five tries, each with a new layout but the same 
 3. *A body.* 3D worlds whose things behave by the books (/home/yezus/agent/swarm/live/cardworld.py is the beginning of a fast one): the brain presses the pad itself, ten times a second. Its habits say where to go first, its notebook what to do differently next time.
 4. *Our own games*, from the picture, in real time; judged in games nobody has practised.
 5. *Mario*, cold: five fresh starts in a row, memory kept, no save states. With a black picture it has to fail.
+6. *Mario, on and on.* The same brain plays on, without save states, with the game's own save file, as a child would, its notebook kept. Count the stars and the playing time each of them took. On the whole each star has to cost less than the ones before; if it does not, the brain collects and learns nothing. 120 is the end, then the next game.
 
 Build from both ends: two of the cards belong to the next rung, one always to the far end: from the first hour on the brain of the moment, however poor, plays five cold starts of the real Mario with the pad, and the film is looked at. What Mario shows is used to find the fault, never to practise on Mario. What breaks at the far end tells the others what to practise.
 
