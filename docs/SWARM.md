@@ -2,7 +2,22 @@
 
 For whoever builds the brain next. The goal, in the owner's words, is in `swarm/GOAL.md`: an agent that learns to beat any game it tries to play, like an eight year old with a new one, and later runs a body in a house it has never seen.
 
-## Start
+## Which command when
+
+There is no brain yet that is worth mending, and the owner has ruled out small fixes to today's player (24 December, 18:20). So the work goes in this order, everything in the background:
+
+```bash
+cd /home/yezus/agent && swarm ask swarm/QUESTION.md --as designs --minutes 45
+swarm ask swarm/ATTACK.md --of designs --as attacks --minutes 30
+swarm crew swarm/WORLDS.md --as worlds --minutes 120 --cards 0,1,2
+swarm crew A.md --as a --team claude:1,codex:1,gemini:1 --cards 0 --minutes 240 --read runs/lab/swarm/worlds/work/out   # and b on card 1, c on card 2, at the same time
+```
+
+`ask`: everybody answers alone, swarm/CANDIDATE.md is locked away; with `--of`, every design goes without its author's name to two opponents from other houses. `crew`: a mixed team builds and trains one thing of its own for hours in one common folder (`runs/lab/swarm/NAME/work`; what is handed in lies in `out/`). Heads live 45 minutes and hand over in writing; jobs run outside of them in a locked room, up to the memory and the card the team has, and go on when a head ends. `swarm status NAME`, `swarm stop NAME`. The same NAME goes on where it stopped.
+
+`swarm build`, below, comes back when there is **one new brain** to be made better: put it into a folder of its own under `swarm/problems/`.
+
+## Making one brain better: `swarm build`
 
 ```bash
 cd /home/yezus/agent && nohup swarm build play --as brain --rounds 1 --minutes 30 --settle 30 > runs/lab/swarm/brain.log 2>&1 &
@@ -43,6 +58,8 @@ Nine agents, three of each house, build **one** brain (`swarm/problems/play/brai
 
 | You have | Use |
 | --- | --- |
+| the beginning of research: nobody knows yet what to build | `swarm ask QUESTION.md --as NAME --minutes 45`, then `swarm ask ATTACK.md --of NAME`. One page each, no card |
+| something big that has to be built or trained first, or rival designs side by side | `swarm crew TASK.md --as NAME --team claude:1,codex:1,gemini:1 --cards 0 --minutes 240`: one team, one folder, one card |
 | a claim, a design, a long run about to start | `swarm check CLAIM.md --read PATH...`: three houses try to break it from the raw records, one reproduces what the other finds; 15 to 25 minutes, no card. It has found real faults every single time |
 | a plan for more than half an hour | `swarm advise PLAN.md --facts swarm/FACTS.md --read PATH...`: Astra writes its own plan from the owner's words first, then says what is wrong with yours |
 | an idea somebody calls new | `swarm new IDEA.md`: three houses look for the work that already did it. Of our first three ideas most had been done |

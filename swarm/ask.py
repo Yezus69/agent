@@ -1,39 +1,62 @@
-"""What an agent's ./try, ./note and ./board do: put a slip into the judge's box and wait for the answer. An agent can write nothing else of the record."""
-import json
+"""One question to many agents of the three houses, everybody alone in a room of their own. For the two first steps of research: everybody designs before anybody has seen another
+design, and then every design goes without its author's name to two opponents from other houses."""
+import glob
 import os
-import sys
+import re
+import shutil
 import time
-import uuid
 
-kind, who, rest = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3:]
-room = os.path.dirname(who["inbox"]) + "/rooms/" + who["room"]
-ask = {k: who[k] for k in ("group", "house", "room")} | dict(kind=kind, ticket=uuid.uuid4().hex[:8])
-if "--help" in rest or "-h" in rest:
-    sys.exit('./try FILE.py "the idea in one line" [--against N]      ./note "what you found out"      ./board')
-if kind == "try":
-    if "--against" in rest:
-        i = rest.index("--against")
-        ask["against"] = int(rest[i + 1].strip("#"))
-        del rest[i : i + 2]
-    if len(rest) < 2:
-        sys.exit('./try FILE.py "the idea in one line" [--against N]')
-    ask |= dict(file=rest[0], idea=rest[1])
-elif kind == "note":
-    if not rest:
-        sys.exit('./note "what you found out"')
-    ask |= dict(text=" ".join(rest))
-if kind == "wait":
-    answer = f"{room}/in/{rest[0]}"
-else:
-    slip = f"{who['inbox']}/{time.time():.3f}-{ask['ticket']}"
-    with open(slip + ".part", "w") as f:
-        json.dump(ask, f)
-    os.rename(slip + ".part", slip + ".json")
-    answer = f"{room}/in/{ask['ticket']}"
-end = time.time() + 540
-while time.time() < end:
-    if os.path.exists(answer):
-        print(open(answer).read())
-        sys.exit()
-    time.sleep(0.5)
-print(f"still in the queue; ask again with: python3 {os.path.abspath(__file__)} wait '{json.dumps(who)}' {ask['ticket']}")
+from . import minds
+from .minds import REPO
+from .team import HERE
+
+SEALED = HERE + "/CANDIDATE.md"  # the best guess of an earlier session: who has read it no longer thinks alone
+
+ALONE = """You are asked alone. Others get the same question, and nobody sees another answer before all are in. So do not write what everybody would write: say what you really hold to be true, and what would prove you wrong.
+
+What it is all for, in the owner's own words: {here}/GOAL.md. What has been measured: {here}/FACTS.md. What has failed: {repo}/docs/FAILED.md and {repo}/docs/FAILED_SINCE_1217.md. Read them before you answer, and look into the code and the records wherever a fact decides something.{more}
+Change nothing outside your room {room}. Never send anything about this project or its owner to any site. Nobody will answer you.
+
+You have {minutes:.0f} minutes in all and are stopped after that. Your answer is the file {room}/answer.md: write it early and make it better; what is not in it does not count.
+
+# The question
+
+{question}"""
+
+
+def others(seats, back):
+    """back: whose answers are handed on. -> {seat: the two or more it gets}, always from other houses, as evenly as it goes"""
+    load = {s: [] for s in seats}
+    for b in back:
+        for _ in range(2):
+            free = [s for s in seats if s.split("-")[0] != b.split("-")[0] and b not in load[s]]
+            if free:
+                taken = [s.split("-")[0] for s in seats if b in load[s]]
+                load[min(free, key=lambda s: (s.split("-")[0] in taken, len(load[s]), seats.index(s)))].append(b)
+    return load
+
+
+def ask(question, seats, home, minutes=30, reads=(), of=None):
+    """question: a file; of: the folder of an earlier ask, whose answers go to opponents. -> one page with everything that was said"""
+    back = sorted(os.path.basename(os.path.dirname(f)) for f in glob.glob(f"{of}/*/answer.md")) if of else []
+    gets, names, P = others(seats, back) if of else {}, {b: f"DESIGN_{chr(65 + i)}" for i, b in enumerate(back)}, {}
+    for s in seats:
+        if of and not gets[s]:
+            continue
+        room = f"{home}/{s}"
+        os.makedirs(room, exist_ok=True)
+        for b in gets.get(s, []):
+            shutil.copy(f"{of}/{b}/answer.md", f"{room}/{names[b]}.md")
+        more = "\nIn your room lie, without their authors' names: " + ", ".join(names[b] + ".md" for b in gets[s]) + ". Your answer names them by these letters.\n" if of else ""
+        text = ALONE.format(here=HERE, repo=REPO, room=room, minutes=minutes, more=more, question=open(question).read())
+        P[s] = minds.start(s.split("-")[0], room, text, f"{home}/{s}.jsonl", read=list(reads), hide=() if of else (SEALED,), net=True)  # the repository can be read anyway; naming this folder here would open what is sealed
+    t = time.time()
+    while time.time() - t < minutes * 60 and any(p.poll() is None for p in P.values()):
+        time.sleep(1)
+    [minds.stop(p) for p in P.values()]
+    said = {s: open(f"{home}/{s}/answer.md").read().strip() if os.path.exists(f"{home}/{s}/answer.md") else "" for s in P}
+    page = [f"# {len(P)} asked, {sum(map(bool, said.values()))} answered"]
+    page += [f"{names[b]} is by {b} ({of}/{b}/answer.md); its opponents: {', '.join(s for s in P if b in gets[s])}" for b in back]
+    page += [f"\n# {s}\n\n" + (re.sub(r"(?m)^#", "##", said[s]) or f"no answer: see {home}/{s}.jsonl") for s in P]
+    open(home + "/page.md", "w").write("\n".join(page) + "\n")
+    return f"{home}/page.md\n\n" + "\n".join(page)

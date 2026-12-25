@@ -1,0 +1,21 @@
+# One candidate, to be opened only after everybody has written down a design of their own
+
+Written on the evening of 24 December 2026 by the Claude session that built the harness, and rewritten after Astra, Neon and Fable had taken its first version apart (runs/lab/swarm/advice/20261224-1827-prompt). It is a guess with a test that can kill it in three hours. Beat it or build it.
+
+**The claim.** A brain gets more intelligent with experience only if practice pays for *learning*. Ours never was: in 94 hours it was taught what to do in 41 games, 9.6 seconds at a time, and nobody ever trained it on, or even measured, whether a later try is better than the first.
+
+**The idea.**
+1. **One net that presses the pad itself**, 7 to 30 million weights, a causal transformer that has the whole series before it: what it saw, did, expected, and what came of it. No language model. Not a mind on top of the old body, which won 3 of 48 games even with a perfect guide.
+2. **The unit of practice is a series of five tries.** Every try has a new layout; the rules stay the same for the series and are hidden: what each button does, what hurts, which key fits which door, what opens what, what the goal is. Then the rules are thrown away. A route is worth nothing, not even within the series; only what was found out carries over.
+3. **It is paid for the sum of the five tries**, so the first try is worth what it makes possible later. The pay teaches only in practice and is never shown to it: Mario gives none. That a try went well it has to see for itself, by what the world shows (a door opens, a counter goes up, a word on the screen), and those signs differ from world to world too.
+4. **Worlds without end.** One world maker, built by the team from the parts of our 60 games, draws the rules and layouts, thousands of them, always at the edge of what the net can do. What the frontier models know about the world goes in here, never as presses. Without pictures at first: rays to the ground, walls and things, how a thing looks as a vector, the words on it.
+5. **What only save states give.** From any moment copies of the running game show what other ways of its own would have brought (24 decisions ahead today): that teaches far more per moment than reward alone, and no paid model is asked. And the price of finding something out can be measured: hide the result of an experiment from its memory by lot, and see how much worse the later tries become.
+6. **Then the eyes.** The same worlds with the pictures on: the frozen picture nets learn to deliver what the rays delivered. Then the games nobody practised, then Mario, cold.
+
+**Why it is possible here.** The games run at 306,000 moments a second on this machine without pictures and without a brain. A net of 7 million weights learns from 1.3 million decisions a second on one card, one of 27 million from 0.4 to 0.5 million, over whole series of 1,500 decisions at once. All measured on 24 December; how fast the two run together is not. An hour could be up to a billion moments. The agent of 2023 that did learn to learn (AdA, arXiv 2301.07608) had 25 to 100 billion.
+
+**What kills it, in three hours.**
+- First a cheat written by hand that remembers the hidden rules from the first try. If it is not clearly better in the fifth, there is nothing in these worlds to learn: mend the worlds.
+- Then 90 minutes on 10 sets of rules and 90 on 1,000, equal steps, and five tries each under 50 sets of rules never seen. The fifth try has to beat the first, the same net with its memory wiped, and the same net with the memory of another world; and all that more after 1,000 than after 10.
+
+**Where it is weak.** It still learns from a reward, and that alone has never worked here; what has to carry it are the copies (what other ways would have brought, at every moment) and the sheer amount of practice. From drawn worlds to a real game, and from rays to pictures, are two bridges nobody here has crossed. An hour may be too little for it to appear at all. And the principle is known (RL² 2016, AdA 2023). New would be: save states that show what other ways would have brought, the measured price of an experiment, and the step from there into a bought game, from pixels, on one workstation. To be checked with `swarm new`.

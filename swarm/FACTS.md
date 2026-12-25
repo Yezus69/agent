@@ -1,4 +1,16 @@
-# The facts, bare (as of 24 December 2026, 15:25)
+# The facts, bare (24 December 2026)
+
+**Found in the evening of 24 December (read these first).**
+- *Nobody ever trained it to learn, or measured whether it does.* In all its practice a lesson was a stretch of 96 beats (9.6 s; `SPAN` in yard/crowd.py on branch practice-worlds) with a diary of the last minutes; what was taught was the best way on from this moment. Map, diary and earlier ways are emptied at every new start (`begin`, `forget` in yard/player.py); a death within a life does not empty them. In play the weights are frozen. Whether a later try at something new is better than the first was never an aim and never looked at.
+- *Speed.* Without pictures and without a brain our 60 games run at 306,000 moments a second on this machine (110 at once, one thread each, 6 s; the median game 1,656, one alone up to 12,700; with copies of the running game 10,000 to 34,000 tried moments a second per game). A causal transformer of 7 million weights learns from 1.3 million decisions a second on one card, one of 27 million from 0.41 (4090) to 0.49 million (72 GB card), over series of 1,500 decisions at once. How fast game and brain run together has not been measured. Practice so far: 290 moments a second in all, because every one is drawn, looked at by the picture nets and thought about; 94 hours of life are 3.4 million moments.
+- *What the games can and cannot do.* They lay out a new place for every seed. Their rules are written into each game; what changes from life to life so far is the look, a mirror, and which button does what, and the booklet says so (yard/guise.py): no hidden rules. A running game can be copied 24 decisions ahead (games/yard/teacher.gd), not for a whole try. Without pictures a game reports where the things around are, up to 95 of them, but what they are and what they do reaches Python only from the drawn game so far (`truth` in games/yard/yard.gd): a small change. With a perfect guide the player won 3 of 48 whole games: the body is weak too.
+- *Stars.* The fourth cost 1,267 power-ons (42 body-hours), the fifth 1,027 (40 body-hours): no star made the next one cheaper. The winners' presses were those of practice.
+- *A strong mind on this body* (23 December, Mario in real time, ten minutes a life): Opus pointing, first level in 12 of 12 lives, 0 stars; no mind 1 of 4; local vision-language models 0 of 8. The owner has ruled out local language and vision-language models as part of the brain (24 December).
+- *The first round of the team:* 40 small parts by nine agents, one joined, no gain on questions nobody had worked on (33 of 81 steps against 34 of 81; Mario: castle 5 of 12 against 9 of 12, no level).
+- *Elsewhere.* AdA (arXiv 2301.07608): memory kept over tries, an enormous variety of tasks and 25 to 100 billion steps gave an agent that gets better from try to try in worlds it has never seen; a larger pool of tasks (50,000 worlds x 500,000 rules against 4,000 x 50,000) gave a better one. Agent-World (arXiv 2604.18292): language models trained in 0 to about 2,000 worlds written by a language model went from 18% to 39% in domains never seen, with less and less gain after 500.
+
+**As of 15:25.**
+
 
 **Machine.** One workstation: two RTX 4090 (24 GB), one RTX PRO 5000 (72 GB), 128 processor threads, 128 GB of memory (jobs together at most 96 GB). Three paid plans (Claude, Codex with Astra, Gemini), each with about half a week's use left until 26 December 03:00 UTC, then a new week. Card time and judgement are scarce, tokens are not.
 

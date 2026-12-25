@@ -353,6 +353,50 @@ def the_lots_find_what_is_there():
     assert all(abs(w[p]["gain"] - true[p]) < 3.5 * w[p]["err"] for p in true)
 
 
+def a_design_never_goes_to_its_own_house():
+    """swarm ask --of: every design gets two opponents from two other houses, and nobody gets more than others"""
+    from .ask import others
+    S = [f"{h}-{k}" for h in ("claude", "codex", "gemini") for k in (1, 2, 3)]
+    for seats, back in ((S, S), (S, S[1:7]), (S[::3], S[::3])):
+        g = others(seats, back)
+        for b in back:
+            houses = [s.split("-")[0] for s in seats if b in g[s]]
+            assert len(set(houses)) == 2 and b.split("-")[0] not in houses, (b, houses)
+        assert max(map(len, g.values())) <= 2, g
+
+
+def the_last_guess_stays_sealed():
+    """Who is asked alone cannot read swarm/CANDIDATE.md: it is not behind any of the doors that are opened"""
+    from .ask import HERE, SEALED
+    from .room import around
+    doors = around(HERE, SEALED)
+    assert SEALED not in doors and not any(SEALED.startswith(d + "/") for d in doors) and HERE + "/GOAL.md" in doors
+
+
+def a_crew_keeps_its_jobs_in_the_room_and_in_line():
+    """swarm crew: a job writes only into the common folder, waits until there is memory for it, is stopped when its time is up or somebody halts it, and says how it ended"""
+    from .crew import Jobs
+    from .minds import REPO
+    work, said = REPO + f"/runs/lab/swarm/selftest-{os.getpid()}", []
+    try:
+        for d in ("jobs", "out", "tmp"):
+            os.makedirs(f"{work}/{d}")
+        J = Jobs(work, [], 10, lambda who, text: said.append((who, text)), time.time() + 40)
+        for n, (name, a) in enumerate(dict(fence=dict(command=f"touch {REPO}/swarm/x; touch out/fine"), big=dict(command="ls jobs", memory=10), late=dict(command="sleep 30", minutes=0.01), halted=dict(command="sleep 30")).items()):
+            json.dump(dict(who="codex-1", memory=4, minutes=1, cards=1) | a, open(f"{work}/jobs/{name}.json", "w"))
+            os.utime(f"{work}/jobs/{name}.json", (n, n))
+        open(work + "/jobs/halted.stop", "w").close()
+        t = time.time()
+        while len(said) < 4 and time.time() - t < 30:
+            J.step(), time.sleep(0.05)
+        J.close()
+        end = {x.split()[1]: x for _, x in said}
+        assert os.path.exists(work + "/out/fine") and not os.path.exists(REPO + "/swarm/x"), said
+        assert list(end)[:2] == ["fence", "big"] and "time was up" in end["late"] and "halted" in end["halted"] and "fence.done" in open(work + "/jobs/big.log").read(), (said, open(work + "/jobs/big.log").read())
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 if __name__ == "__main__":
     checks, bad = [f for f in list(globals().values()) if callable(f) and getattr(f, "__module__", "") == "__main__" and f.__name__ not in ("team", "part", "lived", "slip")], 0
     for f in checks:
