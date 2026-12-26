@@ -1,0 +1,7 @@
+Import("env")
+Import("env_modules")
+env_yard = env_modules.Clone()
+env_yard.add_source_files(env.modules_sources, "*.cpp")
+env_soft = env_yard.Clone()
+env_soft.Append(CCFLAGS=["-march=native", "-O3"])
+env_soft.add_source_files(env.modules_sources, "soft/*.cpp")

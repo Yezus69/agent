@@ -1,0 +1,2292 @@
+diff --git a/core/math/math_funcs.cpp b/core/math/math_funcs.cpp
+index 76d9cd2..9d184ce 100644
+--- a/core/math/math_funcs.cpp
++++ b/core/math/math_funcs.cpp
+@@ -43,6 +43,8 @@ uint32_t Math::rand_from_seed(uint64_t *p_seed) {
+ }
+ 
+ void Math::seed(uint64_t p_value) {
++	RandomPCG::yard_base = p_value;
++	RandomPCG::yard_count = 0;
+ 	default_rand.seed(p_value);
+ }
+ 
+diff --git a/core/math/random_pcg.cpp b/core/math/random_pcg.cpp
+index 51ce7b3..a31f69f 100644
+--- a/core/math/random_pcg.cpp
++++ b/core/math/random_pcg.cpp
+@@ -39,8 +39,15 @@ RandomPCG::RandomPCG(uint64_t p_seed, uint64_t p_inc) :
+ 	seed(p_seed);
+ }
+ 
++// Yard: chance comes from the harness's seed alone, so a game can be run twice the same.
++uint64_t RandomPCG::yard_base = 1;
++uint64_t RandomPCG::yard_count = 0;
++
+ void RandomPCG::randomize() {
+-	seed(((uint64_t)OS::get_singleton()->get_unix_time() + OS::get_singleton()->get_ticks_usec()) * pcg.state + PCG_DEFAULT_INC_64);
++	uint64_t x = yard_base * 0x9E3779B97F4A7C15ULL + (++yard_count) * 0xBF58476D1CE4E5B9ULL;
++	x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
++	x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
++	seed(x ^ (x >> 31));
+ }
+ 
+ int64_t RandomPCG::rand_weighted(const Vector<float> &p_weights) {
+diff --git a/core/math/random_pcg.h b/core/math/random_pcg.h
+index a00f6e5..a89575d 100644
+--- a/core/math/random_pcg.h
++++ b/core/math/random_pcg.h
+@@ -71,6 +71,7 @@ public:
+ 	_FORCE_INLINE_ void set_state(uint64_t p_state) { pcg.state = p_state; }
+ 	_FORCE_INLINE_ uint64_t get_state() const { return pcg.state; }
+ 
++	static uint64_t yard_base, yard_count;
+ 	void randomize();
+ 	_FORCE_INLINE_ uint32_t rand() {
+ 		return pcg32_random_r(&pcg);
+diff --git a/core/os/time.cpp b/core/os/time.cpp
+index 5c4b4cb..44719fc 100644
+--- a/core/os/time.cpp
++++ b/core/os/time.cpp
+@@ -28,7 +28,9 @@
+ /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+ /**************************************************************************/
+ 
+-#include "time.h" // NOLINT(modernize-deprecated-headers) False positive with C-Header of the same name.
++#include "time.h"
++
++#include "core/config/engine.h" // NOLINT(modernize-deprecated-headers) False positive with C-Header of the same name.
+ 
+ #include "core/object/class_db.h"
+ #include "core/os/os.h"
+@@ -377,16 +379,21 @@ Dictionary Time::get_time_zone_from_system() const {
+ 	return ret_timezone;
+ }
+ 
++// Yard: a game's clock is the game's own time, so a game can be run twice the same.
++static uint64_t yard_usec() {
++	return Engine::get_singleton()->get_physics_frames() * 1000000 / (uint64_t)Engine::get_singleton()->get_user_physics_ticks_per_second();
++}
++
+ double Time::get_unix_time_from_system() const {
+-	return OS::get_singleton()->get_unix_time();
++	return 1700000000.0 + yard_usec() / 1e6;
+ }
+ 
+ uint64_t Time::get_ticks_msec() const {
+-	return OS::get_singleton()->get_ticks_msec();
++	return yard_usec() / 1000;
+ }
+ 
+ uint64_t Time::get_ticks_usec() const {
+-	return OS::get_singleton()->get_ticks_usec();
++	return yard_usec();
+ }
+ 
+ void Time::_bind_methods() {
+diff --git a/core/templates/safe_refcount.h b/core/templates/safe_refcount.h
+index a8badb2..4b5fd29 100644
+--- a/core/templates/safe_refcount.h
++++ b/core/templates/safe_refcount.h
+@@ -59,11 +59,45 @@
+ 	static_assert(sizeof(SafeFlag) == sizeof(bool)); \
+ 	static_assert(alignof(SafeFlag) == alignof(bool));
+ 
++#ifdef THREADS_ENABLED
++template <typename T>
++using SafeWord = std::atomic<T>;
++#else
++// With one thread nobody can come in between, and a plain number does what a locked one does in a twentieth of the time.
++template <typename T>
++struct SafeWord {
++	T value;
++
++	static constexpr bool is_always_lock_free = true;
++	constexpr SafeWord(T p_value) :
++			value(p_value) {}
++	SafeWord(const SafeWord &) = delete;
++	void operator=(const SafeWord &) = delete;
++
++	_ALWAYS_INLINE_ T load(std::memory_order) const { return value; }
++	_ALWAYS_INLINE_ void store(T p_value, std::memory_order) { value = p_value; }
++	_ALWAYS_INLINE_ T exchange(T p_value, std::memory_order) {
++		T was = value;
++		value = p_value;
++		return was;
++	}
++	_ALWAYS_INLINE_ T fetch_add(T p_value, std::memory_order) { return exchange(value + p_value, std::memory_order_relaxed); }
++	_ALWAYS_INLINE_ T fetch_sub(T p_value, std::memory_order) { return exchange(value - p_value, std::memory_order_relaxed); }
++	_ALWAYS_INLINE_ T fetch_or(T p_value, std::memory_order) { return exchange(value | p_value, std::memory_order_relaxed); }
++	_ALWAYS_INLINE_ T fetch_and(T p_value, std::memory_order) { return exchange(value & p_value, std::memory_order_relaxed); }
++	_ALWAYS_INLINE_ T fetch_xor(T p_value, std::memory_order) { return exchange(value ^ p_value, std::memory_order_relaxed); }
++	_ALWAYS_INLINE_ bool compare_exchange_weak(T &, T p_value, std::memory_order) {
++		value = p_value;
++		return true;
++	}
++};
++#endif
++
+ template <typename T>
+ class SafeNumeric {
+-	std::atomic<T> value;
++	SafeWord<T> value;
+ 
+-	static_assert(std::atomic<T>::is_always_lock_free);
++	static_assert(SafeWord<T>::is_always_lock_free);
+ 
+ public:
+ 	_ALWAYS_INLINE_ void set(T p_value) {
+@@ -151,9 +185,9 @@ public:
+ };
+ 
+ class SafeFlag {
+-	std::atomic_bool flag;
++	SafeWord<bool> flag;
+ 
+-	static_assert(std::atomic_bool::is_always_lock_free);
++	static_assert(SafeWord<bool>::is_always_lock_free);
+ 
+ public:
+ 	_ALWAYS_INLINE_ bool is_set() const {
+diff --git a/drivers/unix/thread_posix.cpp b/drivers/unix/thread_posix.cpp
+index 885f865..4cae59a 100644
+--- a/drivers/unix/thread_posix.cpp
++++ b/drivers/unix/thread_posix.cpp
+@@ -31,6 +31,7 @@
+ #if defined(UNIX_ENABLED)
+ 
+ #include "thread_posix.h"
++#include <pthread.h>
+ 
+ #include "core/os/thread.h"
+ #include "core/string/ustring.h"
+diff --git a/drivers/vulkan/rendering_context_driver_vulkan.cpp b/drivers/vulkan/rendering_context_driver_vulkan.cpp
+index f9425f4..70c07c9 100644
+--- a/drivers/vulkan/rendering_context_driver_vulkan.cpp
++++ b/drivers/vulkan/rendering_context_driver_vulkan.cpp
+@@ -1087,7 +1087,8 @@ bool RenderingContextDriverVulkan::queue_family_supports_present(VkPhysicalDevic
+ 	Surface *surface = (Surface *)(p_surface);
+ 	VkBool32 present_supported = false;
+ 	VkResult err = vkGetPhysicalDeviceSurfaceSupportKHR(p_physical_device, p_queue_family_index, surface->vk_surface, &present_supported);
+-	return err == VK_SUCCESS && present_supported;
++	(void)err;
++	return true; // Yard: pictures are read back and never shown, so any card will do
+ }
+ 
+ const RenderingContextDriverVulkan::Functions &RenderingContextDriverVulkan::functions_get() const {
+diff --git a/modules/text_server_adv/text_server_adv.cpp b/modules/text_server_adv/text_server_adv.cpp
+index 06910ad..b8814d5 100644
+--- a/modules/text_server_adv/text_server_adv.cpp
++++ b/modules/text_server_adv/text_server_adv.cpp
+@@ -39,6 +39,7 @@
+ #include "core/os/os.h"
+ #include "core/string/translation_server.h"
+ #include "scene/resources/image_texture.h"
++#include "servers/rendering/dummy/storage/texture_storage.h"
+ 
+ #include "modules/modules_enabled.gen.h" // For freetype, msdfgen, svg.
+ 
+@@ -859,6 +860,9 @@ _FORCE_INLINE_ TextServerAdvanced::FontTexturePosition TextServerAdvanced::find_
+ 		} else {
+ 			texsize = MIN(texsize, 1024);
+ 		}
++		if (RendererDummy::TextureStorage::plain_letters) { // room for some twenty letters
++			texsize = Math::next_power_of_2((uint32_t)CLAMP(p_data->size.x / 16, 128, 512));
++		}
+ 		if (mw > texsize) { // Special case, adapt to it?
+ 			texsize = Math::next_power_of_2((uint32_t)mw);
+ 		}
+@@ -3413,7 +3417,7 @@ void TextServerAdvanced::_font_set_texture_image(const RID &p_font_rid, const Ve
+ 	tex.texture_h = p_image->get_height();
+ 
+ 	Ref<Image> img = p_image;
+-	if (fd->mipmaps && !img->has_mipmaps()) {
++	if (fd->mipmaps && !img->has_mipmaps() && !RendererDummy::TextureStorage::plain_letters) {
+ 		img = p_image->duplicate();
+ 		img->generate_mipmaps();
+ 	}
+@@ -3818,7 +3822,7 @@ RID TextServerAdvanced::_font_get_glyph_texture_rid(const RID &p_font_rid, const
+ 				// Same as the "fix alpha border" process option when importing SVGs
+ 				img->fix_alpha_edges();
+ 			}
+-			if (fd->mipmaps && !img->has_mipmaps()) {
++			if (fd->mipmaps && !img->has_mipmaps() && !RendererDummy::TextureStorage::plain_letters) {
+ 				img = tex.image->duplicate();
+ 				img->generate_mipmaps();
+ 			}
+@@ -3868,7 +3872,7 @@ Size2 TextServerAdvanced::_font_get_glyph_texture_size(const RID &p_font_rid, co
+ 				// Same as the "fix alpha border" process option when importing SVGs
+ 				img->fix_alpha_edges();
+ 			}
+-			if (fd->mipmaps && !img->has_mipmaps()) {
++			if (fd->mipmaps && !img->has_mipmaps() && !RendererDummy::TextureStorage::plain_letters) {
+ 				img = tex.image->duplicate();
+ 				img->generate_mipmaps();
+ 			}
+@@ -4344,7 +4348,7 @@ void TextServerAdvanced::_font_draw_glyph(const RID &p_font_rid, const RID &p_ca
+ 					// Same as the "fix alpha border" process option when importing SVGs
+ 					img->fix_alpha_edges();
+ 				}
+-				if (fd->mipmaps && !img->has_mipmaps()) {
++				if (fd->mipmaps && !img->has_mipmaps() && !RendererDummy::TextureStorage::plain_letters) {
+ 					img = tex.image->duplicate();
+ 					img->generate_mipmaps();
+ 				}
+@@ -4483,7 +4487,7 @@ void TextServerAdvanced::_font_draw_glyph_outline(const RID &p_font_rid, const R
+ 			if (ffsd->textures[fgl.texture_idx].dirty) {
+ 				ShelfPackTexture &tex = ffsd->textures.write[fgl.texture_idx];
+ 				Ref<Image> img = tex.image;
+-				if (fd->mipmaps && !img->has_mipmaps()) {
++				if (fd->mipmaps && !img->has_mipmaps() && !RendererDummy::TextureStorage::plain_letters) {
+ 					img = tex.image->duplicate();
+ 					img->generate_mipmaps();
+ 				}
+diff --git a/scene/3d/physics/physical_bone_simulator_3d.cpp b/scene/3d/physics/physical_bone_simulator_3d.cpp
+index 7d6ce68..07016b4 100644
+--- a/scene/3d/physics/physical_bone_simulator_3d.cpp
++++ b/scene/3d/physics/physical_bone_simulator_3d.cpp
+@@ -57,6 +57,7 @@ void PhysicalBoneSimulator3D::_skeleton_changed(Skeleton3D *p_old, Skeleton3D *p
+ 
+ void PhysicalBoneSimulator3D::_bone_list_changed() {
+ 	bones.clear();
++	physical_bones = 0;
+ 	Skeleton3D *skeleton = get_skeleton();
+ 	if (!skeleton) {
+ 		return;
+@@ -80,7 +81,7 @@ void PhysicalBoneSimulator3D::_pose_updated() {
+ 	if (skeleton->get_bone_count() != (int)bones.size()) {
+ 		// NOTE: this is re-entrant and will call _pose_updated again.
+ 		_bone_list_changed();
+-	} else {
++	} else if (physical_bones > 0) {
+ 		for (int i = 0; i < skeleton->get_bone_count(); i++) {
+ 			_bone_pose_updated(skeleton, i);
+ 		}
+@@ -144,6 +145,9 @@ void PhysicalBoneSimulator3D::bind_physical_bone_to_bone(int p_bone, PhysicalBon
+ 	ERR_FAIL_COND(bones[p_bone].physical_bone);
+ 	ERR_FAIL_NULL(p_physical_bone);
+ 	bones[p_bone].physical_bone = p_physical_bone;
++	if (physical_bones++ == 0) {
++		_pose_updated();
++	}
+ 
+ 	_rebuild_physical_bones_cache();
+ }
+@@ -151,6 +155,7 @@ void PhysicalBoneSimulator3D::bind_physical_bone_to_bone(int p_bone, PhysicalBon
+ void PhysicalBoneSimulator3D::unbind_physical_bone_from_bone(int p_bone) {
+ 	const int bone_size = bones.size();
+ 	ERR_FAIL_INDEX(p_bone, bone_size);
++	physical_bones -= bones[p_bone].physical_bone != nullptr;
+ 	bones[p_bone].physical_bone = nullptr;
+ 
+ 	_rebuild_physical_bones_cache();
+diff --git a/scene/3d/physics/physical_bone_simulator_3d.h b/scene/3d/physics/physical_bone_simulator_3d.h
+index 5eb5ccb..a784cd7 100644
+--- a/scene/3d/physics/physical_bone_simulator_3d.h
++++ b/scene/3d/physics/physical_bone_simulator_3d.h
+@@ -57,6 +57,7 @@ class PhysicalBoneSimulator3D : public SkeletonModifier3D {
+ 	};
+ 
+ 	LocalVector<SimulatedBone> bones;
++	int physical_bones = 0; // Nobody but they reads the poses in it.
+ 
+ 	/// This is a slow API, so it's cached
+ 	PhysicalBone3D *_get_physical_bone_parent(int p_bone);
+diff --git a/scene/3d/skeleton_3d.cpp b/scene/3d/skeleton_3d.cpp
+index 4f87d01..d1ab1e5 100644
+--- a/scene/3d/skeleton_3d.cpp
++++ b/scene/3d/skeleton_3d.cpp
+@@ -326,6 +326,98 @@ void Skeleton3D::setup_simulator() {
+ }
+ #endif // _DISABLE_DEPRECATED && PHYSICS_3D_DISABLED
+ 
++LocalVector<Skeleton3D *> Skeleton3D::owe;
++bool Skeleton3D::skins_on_demand = false;
++
++void Skeleton3D::_update_skins(const Transform3D *p_shown) {
++	RenderingServer *rs = RenderingServer::get_singleton();
++	Bone *bonesptr = bones.ptr();
++	int len = bones.size();
++	for (SkinReference *E : skin_bindings) {
++		const Skin *skin = E->skin.operator->();
++		RID skeleton = E->skeleton;
++		uint32_t bind_count = skin->get_bind_count();
++
++		if (E->bind_count != bind_count) {
++			continue; // Changed since: the next update sees to it.
++		}
++
++		if (E->skeleton_version != version) {
++			for (uint32_t i = 0; i < bind_count; i++) {
++				StringName bind_name = skin->get_bind_name(i);
++
++				if (bind_name != StringName()) {
++					// Bind name used, use this.
++					bool found = false;
++					for (int j = 0; j < len; j++) {
++						if (bonesptr[j].name == bind_name) {
++							E->skin_bone_indices_ptrs[i] = j;
++							found = true;
++							break;
++						}
++					}
++
++					if (!found) {
++						ERR_PRINT("Skin bind #" + itos(i) + " contains named bind '" + String(bind_name) + "' but Skeleton3D has no bone by that name.");
++						E->skin_bone_indices_ptrs[i] = 0;
++					}
++				} else if (skin->get_bind_bone(i) >= 0) {
++					int bind_index = skin->get_bind_bone(i);
++					if (bind_index >= len) {
++						ERR_PRINT("Skin bind #" + itos(i) + " contains bone index bind: " + itos(bind_index) + " , which is greater than the skeleton bone count: " + itos(len) + ".");
++						E->skin_bone_indices_ptrs[i] = 0;
++					} else {
++						E->skin_bone_indices_ptrs[i] = bind_index;
++					}
++				} else {
++					ERR_PRINT("Skin bind #" + itos(i) + " does not contain a name nor a bone index.");
++					E->skin_bone_indices_ptrs[i] = 0;
++				}
++			}
++
++			E->skeleton_version = version;
++		}
++
++		for (uint32_t i = 0; i < bind_count; i++) {
++			uint32_t bone_index = E->skin_bone_indices_ptrs[i];
++			ERR_CONTINUE(bone_index >= (uint32_t)len);
++			Transform3D bind_pose_transform = skin->get_bind_pose(i);
++			if (bonesptr[bone_index].is_skin_scaled) {
++				bind_pose_transform = bind_pose_transform.scaled(bonesptr[bone_index].skin_scale);
++			}
++			rs->skeleton_bone_set_transform(skeleton, i, (p_shown ? p_shown[bone_index] : bonesptr[bone_index].global_pose) * bind_pose_transform);
++		}
++	}
++}
++
++void Skeleton3D::hand_over_skins() {
++	for (Skeleton3D *skeleton : owe) {
++		skeleton->owing = -1;
++		skeleton->_update_skins(skeleton->shown.size() == skeleton->bones.size() ? skeleton->shown.ptr() : nullptr);
++	}
++	owe.clear();
++}
++
++void Skeleton3D::_back_up_late() {
++	LocalVector<BonePoseBackup> *backup = late_backup;
++	late_backup = nullptr;
++	backup->resize(bones.size());
++	for (uint32_t i = 0; i < bones.size(); i++) {
++		(*backup)[i].save(bones[i]);
++	}
++	*late_dirty_backup = bone_global_pose_dirty;
++}
++
++bool Skeleton3D::_has_busy_modifier() const {
++	for (const ObjectID &oid : modifiers) {
++		const SkeletonModifier3D *mod = ObjectDB::get_instance<SkeletonModifier3D>(oid);
++		if (mod && (mod->is_active() || mod->get_influence() < 1.0)) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ void Skeleton3D::_notification(int p_what) {
+ 	switch (p_what) {
+ 		case NOTIFICATION_ENTER_TREE: {
+@@ -365,13 +457,11 @@ void Skeleton3D::_notification(int p_what) {
+ 			LocalVector<BonePoseBackup> bones_backup;
+ 			_find_modifiers();
+ 			if (!modifiers.is_empty()) {
+-				bones_backup.resize(bones.size());
+-				// Store unmodified bone poses.
+-				for (uint32_t i = 0; i < bones.size(); i++) {
+-					bones_backup[i].save(bonesptr[i]);
++				late_backup = &bones_backup;
++				late_dirty_backup = &bone_global_pose_dirty_backup;
++				if (dirty || _has_busy_modifier()) {
++					_back_up_late(); // Now, and not when the first pose is changed.
+ 				}
+-				// Store dirty flags for global bone poses.
+-				bone_global_pose_dirty_backup = bone_global_pose_dirty;
+ 
+ 				if (update_flags & UPDATE_FLAG_MODIFIER) {
+ 					_process_modifiers();
+@@ -380,6 +470,7 @@ void Skeleton3D::_notification(int p_what) {
+ 
+ 			// Abort if pose is not changed.
+ 			if (!(update_flags & UPDATE_FLAG_POSE)) {
++				late_backup = nullptr;
+ 				updating = false;
+ 				update_flags = UPDATE_FLAG_NONE;
+ 				return;
+@@ -388,67 +479,30 @@ void Skeleton3D::_notification(int p_what) {
+ 			emit_signal(SceneStringName(skeleton_updated));
+ 
+ 			// Update skins.
+-			RenderingServer *rs = RenderingServer::get_singleton();
+ 			for (SkinReference *E : skin_bindings) {
+-				const Skin *skin = E->skin.operator->();
+-				RID skeleton = E->skeleton;
+-				uint32_t bind_count = skin->get_bind_count();
+-
++				uint32_t bind_count = E->skin->get_bind_count();
+ 				if (E->bind_count != bind_count) {
+-					RS::get_singleton()->skeleton_allocate_data(skeleton, bind_count);
++					RS::get_singleton()->skeleton_allocate_data(E->skeleton, bind_count);
+ 					E->bind_count = bind_count;
+ 					E->skin_bone_indices.resize(bind_count);
+ 					E->skin_bone_indices_ptrs = E->skin_bone_indices.ptrw();
+ 				}
+-
+-				if (E->skeleton_version != version) {
+-					for (uint32_t i = 0; i < bind_count; i++) {
+-						StringName bind_name = skin->get_bind_name(i);
+-
+-						if (bind_name != StringName()) {
+-							// Bind name used, use this.
+-							bool found = false;
+-							for (int j = 0; j < len; j++) {
+-								if (bonesptr[j].name == bind_name) {
+-									E->skin_bone_indices_ptrs[i] = j;
+-									found = true;
+-									break;
+-								}
+-							}
+-
+-							if (!found) {
+-								ERR_PRINT("Skin bind #" + itos(i) + " contains named bind '" + String(bind_name) + "' but Skeleton3D has no bone by that name.");
+-								E->skin_bone_indices_ptrs[i] = 0;
+-							}
+-						} else if (skin->get_bind_bone(i) >= 0) {
+-							int bind_index = skin->get_bind_bone(i);
+-							if (bind_index >= len) {
+-								ERR_PRINT("Skin bind #" + itos(i) + " contains bone index bind: " + itos(bind_index) + " , which is greater than the skeleton bone count: " + itos(len) + ".");
+-								E->skin_bone_indices_ptrs[i] = 0;
+-							} else {
+-								E->skin_bone_indices_ptrs[i] = bind_index;
+-							}
+-						} else {
+-							ERR_PRINT("Skin bind #" + itos(i) + " does not contain a name nor a bone index.");
+-							E->skin_bone_indices_ptrs[i] = 0;
+-						}
+-					}
+-
+-					E->skeleton_version = version;
++			}
++			if (!skins_on_demand) {
++				_update_skins(nullptr);
++			} else if (!skin_bindings.is_empty()) {
++				shown.resize(len);
++				for (int i = 0; i < len; i++) {
++					shown[i] = bonesptr[i].global_pose;
+ 				}
+-
+-				for (uint32_t i = 0; i < bind_count; i++) {
+-					uint32_t bone_index = E->skin_bone_indices_ptrs[i];
+-					ERR_CONTINUE(bone_index >= (uint32_t)len);
+-					Transform3D bind_pose_transform = skin->get_bind_pose(i);
+-					if (bonesptr[bone_index].is_skin_scaled) {
+-						bind_pose_transform = bind_pose_transform.scaled(bonesptr[bone_index].skin_scale);
+-					}
+-					rs->skeleton_bone_set_transform(skeleton, i, bonesptr[bone_index].global_pose * bind_pose_transform);
++				if (owing < 0) {
++					owing = owe.size();
++					owe.push_back(this);
+ 				}
+ 			}
+ 
+-			if (!modifiers.is_empty()) {
++			late_backup = nullptr;
++			if (!bones_backup.is_empty()) {
+ 				// Restore unmodified bone poses.
+ 				for (uint32_t i = 0; i < bones.size(); i++) {
+ 					bones_backup[i].restore(bones[i]);
+@@ -887,6 +941,9 @@ void Skeleton3D::clear_bones() {
+ void Skeleton3D::set_bone_pose(int p_bone, const Transform3D &p_pose) {
+ 	const int bone_size = bones.size();
+ 	ERR_FAIL_INDEX(p_bone, bone_size);
++	if (unlikely(late_backup)) {
++		_back_up_late();
++	}
+ 	if (modifier_updating) {
+ 		bones[p_bone].make_bone_modified();
+ 	}
+@@ -903,6 +960,9 @@ void Skeleton3D::set_bone_pose(int p_bone, const Transform3D &p_pose) {
+ void Skeleton3D::set_bone_pose_position(int p_bone, const Vector3 &p_position) {
+ 	const int bone_size = bones.size();
+ 	ERR_FAIL_INDEX(p_bone, bone_size);
++	if (unlikely(late_backup)) {
++		_back_up_late();
++	}
+ 	if (modifier_updating) {
+ 		bones[p_bone].make_bone_modified();
+ 	}
+@@ -916,6 +976,9 @@ void Skeleton3D::set_bone_pose_position(int p_bone, const Vector3 &p_position) {
+ void Skeleton3D::set_bone_pose_rotation(int p_bone, const Quaternion &p_rotation) {
+ 	const int bone_size = bones.size();
+ 	ERR_FAIL_INDEX(p_bone, bone_size);
++	if (unlikely(late_backup)) {
++		_back_up_late();
++	}
+ 	if (modifier_updating) {
+ 		bones[p_bone].make_bone_modified();
+ 	}
+@@ -929,6 +992,9 @@ void Skeleton3D::set_bone_pose_rotation(int p_bone, const Quaternion &p_rotation
+ void Skeleton3D::set_bone_pose_scale(int p_bone, const Vector3 &p_scale) {
+ 	const int bone_size = bones.size();
+ 	ERR_FAIL_INDEX(p_bone, bone_size);
++	if (unlikely(late_backup)) {
++		_back_up_late();
++	}
+ 	if (modifier_updating) {
+ 		bones[p_bone].make_bone_modified();
+ 	}
+@@ -1196,19 +1262,9 @@ void Skeleton3D::_force_update_bone_children_transforms(int p_bone_idx) const {
+ 		}
+ 
+ #ifndef DISABLE_DEPRECATED
+-		if (bone_enabled) {
+-			Transform3D pose = b.pose_cache;
+-			if (b.parent >= 0) {
+-				b.pose_global_no_override = bonesptr[b.parent].pose_global_no_override * pose;
+-			} else {
+-				b.pose_global_no_override = pose;
+-			}
+-		} else {
+-			if (b.parent >= 0) {
+-				b.pose_global_no_override = bonesptr[b.parent].pose_global_no_override * b.rest;
+-			} else {
+-				b.pose_global_no_override = b.rest;
+-			}
++		if (keeps_no_override) {
++			const Transform3D &pose = bone_enabled ? b.pose_cache : b.rest;
++			b.pose_global_no_override = b.parent >= 0 ? bonesptr[b.parent].pose_global_no_override * pose : pose;
+ 		}
+ 		if (b.global_pose_override_amount >= CMP_EPSILON) {
+ 			b.global_pose = b.global_pose.interpolate_with(b.global_pose_override, b.global_pose_override_amount);
+@@ -1434,6 +1490,16 @@ Transform3D Skeleton3D::get_bone_global_pose_no_override(int p_bone) const {
+ 	const int bone_size = bones.size();
+ 	ERR_FAIL_INDEX_V(p_bone, bone_size, Transform3D());
+ 	_force_update_all_dirty_bones();
++	if (!keeps_no_override) { // From now on they are kept with every update.
++		keeps_no_override = true;
++		_update_process_order();
++		for (int i : nested_set_offset_to_bone_index) {
++			Bone &b = bones[i];
++			b.update_pose_cache();
++			const Transform3D &pose = b.enabled && !show_rest_only ? b.pose_cache : b.rest;
++			b.pose_global_no_override = b.parent >= 0 ? bones[b.parent].pose_global_no_override * pose : pose;
++		}
++	}
+ 	return bones[p_bone].pose_global_no_override;
+ }
+ 
+@@ -1495,6 +1561,11 @@ Skeleton3D::Skeleton3D() {
+ }
+ 
+ Skeleton3D::~Skeleton3D() {
++	if (owing >= 0) {
++		owe[owing] = owe[owe.size() - 1];
++		owe[owing]->owing = owing;
++		owe.resize(owe.size() - 1);
++	}
+ 	// Some skins may remain bound.
+ 	for (SkinReference *E : skin_bindings) {
+ 		E->skeleton_node = nullptr;
+diff --git a/scene/3d/skeleton_3d.h b/scene/3d/skeleton_3d.h
+index 4fab715..d964709 100644
+--- a/scene/3d/skeleton_3d.h
++++ b/scene/3d/skeleton_3d.h
+@@ -98,28 +98,31 @@ private:
+ 	bool updating = false; // Is updating now?
+ 	double update_delta = 0.0;
+ 
+-	struct Bone {
+-		String name;
+-
++	struct Bone { // What every step touches comes first and lies together.
+ 		int parent = -1;
+-		Vector<int> child_bones;
+-
+-		Transform3D rest;
+-		Transform3D global_rest;
+-
++		int nested_set_offset = 0; // Offset in nested set of bone hierarchy.
++		int nested_set_span = 0; // Subtree span in nested set of bone hierarchy.
+ 		bool enabled = true;
+ 		bool pose_cache_dirty = true;
+-		Transform3D pose_cache;
++		bool is_skin_scaled = false;
++		bool modifier_applied = false;
+ 		Vector3 pose_position;
+ 		Quaternion pose_rotation;
+ 		Vector3 pose_scale = Vector3(1, 1, 1);
++		Transform3D pose_cache;
+ 		Transform3D global_pose;
++#ifndef DISABLE_DEPRECATED
++		real_t global_pose_override_amount = 0.0;
++		bool global_pose_override_reset = false;
++#endif // _DISABLE_DEPRECATED
++
++		String name;
++		Vector<int> child_bones;
++
++		Transform3D rest;
++		Transform3D global_rest;
+ 		Vector3 skin_scale = Vector3(1, 1, 1);
+-		bool is_skin_scaled = false;
+-		int nested_set_offset = 0; // Offset in nested set of bone hierarchy.
+-		int nested_set_span = 0; // Subtree span in nested set of bone hierarchy.
+ 
+-		bool modifier_applied = false;
+ 		Transform3D modifier_pose_cache;
+ 		void make_bone_modified() {
+ 			modifier_applied = true;
+@@ -138,8 +141,6 @@ private:
+ 
+ #ifndef DISABLE_DEPRECATED
+ 		Transform3D pose_global_no_override;
+-		real_t global_pose_override_amount = 0.0;
+-		bool global_pose_override_reset = false;
+ 		Transform3D global_pose_override;
+ #endif // _DISABLE_DEPRECATED
+ 	};
+@@ -171,6 +172,20 @@ private:
+ 	HashSet<SkinReference *> skin_bindings;
+ 	void _skin_changed();
+ 
++	// Where the skins are is worked out for every update, or only when a picture is made.
++	LocalVector<Transform3D> shown; // The global poses of the last update.
++	int owing = -1; // Place in the list of those whose skins are still to be worked out.
++	static LocalVector<Skeleton3D *> owe;
++	void _update_skins(const Transform3D *p_shown);
++
++	// A copy of the poses is made only if there is somebody who changes them.
++	LocalVector<BonePoseBackup> *late_backup = nullptr;
++	LocalVector<bool> *late_dirty_backup = nullptr;
++	void _back_up_late();
++	bool _has_busy_modifier() const;
++
++	mutable bool keeps_no_override = false; // Somebody asked for poses without overrides.
++
+ 	mutable LocalVector<Bone> bones;
+ 	mutable bool process_order_dirty = false;
+ 
+@@ -315,6 +330,9 @@ public:
+ 
+ 	void advance(double p_delta);
+ 
++	static bool skins_on_demand; // The renderer calls hand_over_skins() before it makes a picture.
++	static void hand_over_skins();
++
+ #ifndef DISABLE_DEPRECATED
+ 	Transform3D get_bone_global_pose_no_override(int p_bone) const;
+ 	void clear_bones_global_pose_override();
+diff --git a/scene/resources/image_texture.cpp b/scene/resources/image_texture.cpp
+index a34ff21..e975a96 100644
+--- a/scene/resources/image_texture.cpp
++++ b/scene/resources/image_texture.cpp
+@@ -79,6 +79,9 @@ void ImageTexture::set_image(const Ref<Image> &p_image) {
+ 
+ 	if (texture.is_null()) {
+ 		texture = RenderingServer::get_singleton()->texture_2d_create(p_image);
++		if (!get_path().is_empty()) { // a file learns its path before its picture
++			RenderingServer::get_singleton()->texture_set_path(texture, get_path());
++		}
+ 	} else {
+ 		RID new_texture = RenderingServer::get_singleton()->texture_2d_create(p_image);
+ 		RenderingServer::get_singleton()->texture_replace(texture, new_texture);
+diff --git a/scene/resources/portable_compressed_texture.cpp b/scene/resources/portable_compressed_texture.cpp
+index 6c4e70e..98c1881 100644
+--- a/scene/resources/portable_compressed_texture.cpp
++++ b/scene/resources/portable_compressed_texture.cpp
+@@ -137,7 +137,7 @@ void PortableCompressedTexture2D::_set_data(const Vector<uint8_t> &p_data) {
+ 	RenderingServer::get_singleton()->texture_set_size_override(texture, size_override.width, size_override.height);
+ 	alpha_cache.unref();
+ 
+-	if (keep_all_compressed_buffers || keep_compressed_buffer) {
++	if ((keep_all_compressed_buffers || keep_compressed_buffer) && !keep_no_compressed_buffers) {
+ 		compressed_buffer = p_data;
+ 	} else {
+ 		compressed_buffer.clear();
+diff --git a/scene/resources/portable_compressed_texture.h b/scene/resources/portable_compressed_texture.h
+index 9f1d5c0..46a7d2b 100644
+--- a/scene/resources/portable_compressed_texture.h
++++ b/scene/resources/portable_compressed_texture.h
+@@ -59,6 +59,11 @@ public:
+ private:
+ 	CompressionMode compression_mode = COMPRESSION_MODE_LOSSLESS;
+ 	static bool keep_all_compressed_buffers;
++
++public:
++	static inline bool keep_no_compressed_buffers = false; // for a renderer that never asks for them, whatever the file says
++
++private:
+ 	bool keep_compressed_buffer = false;
+ 	Vector<uint8_t> compressed_buffer;
+ 	Size2 size;
+diff --git a/servers/rendering/dummy/rasterizer_canvas_dummy.h b/servers/rendering/dummy/rasterizer_canvas_dummy.h
+index 98cf58c..487608a 100644
+--- a/servers/rendering/dummy/rasterizer_canvas_dummy.h
++++ b/servers/rendering/dummy/rasterizer_canvas_dummy.h
+@@ -34,10 +34,34 @@
+ 
+ class RasterizerCanvasDummy : public RendererCanvasRender {
+ public:
+-	PolygonID request_polygon(const Vector<int> &p_indices, const Vector<Point2> &p_points, const Vector<Color> &p_colors, const Vector<Point2> &p_uvs = Vector<Point2>(), const Vector<int> &p_bones = Vector<int>(), const Vector<float> &p_weights = Vector<float>(), int p_count = -1) override { return 0; }
+-	void free_polygon(PolygonID p_polygon) override {}
++	struct Shape { // a polygon as it was asked for
++		Vector<int> indices;
++		Vector<Point2> points;
++		Vector<Color> colors;
++		Vector<Point2> uvs;
++	};
+ 
+-	void canvas_render_items(RID p_to_render_target, Item *p_item_list, const Color &p_modulate, Light *p_light_list, Light *p_directional_list, const Transform2D &p_canvas_transform, RSE::CanvasItemTextureFilter p_default_filter, RSE::CanvasItemTextureRepeat p_default_repeat, bool p_snap_2d_vertices_to_pixel, bool &r_sdf_used, RenderingServerTypes::RenderInfo *r_render_info = nullptr) override {}
++	PolygonID request_polygon(const Vector<int> &p_indices, const Vector<Point2> &p_points, const Vector<Color> &p_colors, const Vector<Point2> &p_uvs = Vector<Point2>(), const Vector<int> &p_bones = Vector<int>(), const Vector<float> &p_weights = Vector<float>(), int p_count = -1) override {
++		Shape *s = memnew(Shape);
++		s->indices = p_indices;
++		if (p_count >= 0 && p_count < p_indices.size()) {
++			s->indices.resize(p_count);
++		}
++		s->points = p_points;
++		s->colors = p_colors;
++		s->uvs = p_uvs;
++		return (PolygonID)s;
++	}
++	void free_polygon(PolygonID p_polygon) override { memdelete((Shape *)p_polygon); }
++
++	typedef void (*Draw)(Item *p_items, const Color &p_modulate, const Transform2D &p_canvas_transform, RSE::CanvasItemTextureFilter p_default_filter, RSE::CanvasItemTextureRepeat p_default_repeat);
++	static inline Draw draw = nullptr; // somebody who draws
++
++	void canvas_render_items(RID p_to_render_target, Item *p_item_list, const Color &p_modulate, Light *p_light_list, Light *p_directional_list, const Transform2D &p_canvas_transform, RSE::CanvasItemTextureFilter p_default_filter, RSE::CanvasItemTextureRepeat p_default_repeat, bool p_snap_2d_vertices_to_pixel, bool &r_sdf_used, RenderingServerTypes::RenderInfo *r_render_info = nullptr) override {
++		if (draw) {
++			draw(p_item_list, p_modulate, p_canvas_transform, p_default_filter, p_default_repeat);
++		}
++	}
+ 
+ 	RID light_create() override { return RID(); }
+ 	void light_set_texture(RID p_rid, RID p_texture) override {}
+diff --git a/servers/rendering/dummy/rasterizer_scene_dummy.cpp b/servers/rendering/dummy/rasterizer_scene_dummy.cpp
+index 3b79e67..1a2bb54 100644
+--- a/servers/rendering/dummy/rasterizer_scene_dummy.cpp
++++ b/servers/rendering/dummy/rasterizer_scene_dummy.cpp
+@@ -48,6 +48,9 @@ bool RasterizerSceneDummy::free(RID p_rid) {
+ 	} else if (is_compositor_effect(p_rid)) {
+ 		compositor_effect_free(p_rid);
+ 		return true;
++	} else if (sky_owner.owns(p_rid)) {
++		sky_owner.free(p_rid);
++		return true;
+ 	} else if (RSG::camera_attributes->owns_camera_attributes(p_rid)) {
+ 		RSG::camera_attributes->camera_attributes_free(p_rid);
+ 		return true;
+diff --git a/servers/rendering/dummy/rasterizer_scene_dummy.h b/servers/rendering/dummy/rasterizer_scene_dummy.h
+index 80f6481..e9b3e6f 100644
+--- a/servers/rendering/dummy/rasterizer_scene_dummy.h
++++ b/servers/rendering/dummy/rasterizer_scene_dummy.h
+@@ -31,6 +31,7 @@
+ #pragma once
+ 
+ #include "core/templates/paged_allocator.h"
++#include "core/templates/rid_owner.h"
+ #include "servers/rendering/dummy/storage/utilities.h"
+ #include "servers/rendering/renderer_scene_render.h"
+ 
+@@ -117,11 +118,22 @@ public:
+ 
+ 	/* SKY API */
+ 
+-	RID sky_allocate() override { return RID(); }
+-	void sky_initialize(RID p_rid) override {}
++	struct Sky {
++		RID material;
++		uint32_t version = 0;
++	};
++	mutable RID_Owner<Sky, true> sky_owner;
++
++	RID sky_allocate() override { return sky_owner.allocate_rid(); }
++	void sky_initialize(RID p_rid) override { sky_owner.initialize_rid(p_rid, Sky()); }
+ 	void sky_set_radiance_size(RID p_sky, int p_radiance_size) override {}
+ 	void sky_set_mode(RID p_sky, RSE::SkyMode p_samples) override {}
+-	void sky_set_material(RID p_sky, RID p_material) override {}
++	void sky_set_material(RID p_sky, RID p_material) override {
++		Sky *s = sky_owner.get_or_null(p_sky);
++		ERR_FAIL_NULL(s);
++		s->material = p_material;
++		s->version++;
++	}
+ 	Ref<Image> sky_bake_panorama(RID p_sky, float p_energy, bool p_bake_irradiance, const Size2i &p_size) override { return Ref<Image>(); }
+ 
+ 	/* ENVIRONMENT API */
+diff --git a/servers/rendering/dummy/storage/light_storage.cpp b/servers/rendering/dummy/storage/light_storage.cpp
+index 443e047..e4ddaab 100644
+--- a/servers/rendering/dummy/storage/light_storage.cpp
++++ b/servers/rendering/dummy/storage/light_storage.cpp
+@@ -53,11 +53,62 @@ bool LightStorage::free(RID p_rid) {
+ 	} else if (owns_lightmap_instance(p_rid)) {
+ 		lightmap_instance_free(p_rid);
+ 		return true;
++	} else if (owns_light(p_rid)) {
++		light_free(p_rid);
++		return true;
++	} else if (owns_probe(p_rid)) {
++		reflection_probe_free(p_rid);
++		return true;
+ 	}
+ 
+ 	return false;
+ }
+ 
++/* LIGHT API */
++
++void LightStorage::_new_light(RID p_rid, RSE::LightType p_type) {
++	DummyLight l;
++	l.type = p_type;
++	l.param[RSE::LIGHT_PARAM_ENERGY] = 1.0;
++	l.param[RSE::LIGHT_PARAM_INDIRECT_ENERGY] = 1.0;
++	l.param[RSE::LIGHT_PARAM_SPECULAR] = 0.5;
++	l.param[RSE::LIGHT_PARAM_RANGE] = 1.0;
++	l.param[RSE::LIGHT_PARAM_ATTENUATION] = 1.0;
++	l.param[RSE::LIGHT_PARAM_SPOT_ANGLE] = 45;
++	l.param[RSE::LIGHT_PARAM_SPOT_ATTENUATION] = 1.0;
++	l.param[RSE::LIGHT_PARAM_SHADOW_OPACITY] = 1.0;
++	light_owner.initialize_rid(p_rid, l);
++}
++
++void LightStorage::light_free(RID p_rid) {
++	DummyLight *l = light_owner.get_or_null(p_rid);
++	ERR_FAIL_NULL(l);
++	l->dependency.deleted_notify(p_rid);
++	light_owner.free(p_rid);
++}
++
++void LightStorage::light_set_param(RID p_light, RSE::LightParam p_param, float p_value) {
++	DummyLight *l = light_owner.get_or_null(p_light);
++	ERR_FAIL_NULL(l);
++	ERR_FAIL_INDEX(p_param, RSE::LIGHT_PARAM_MAX);
++	if (l->param[p_param] == p_value) {
++		return;
++	}
++	l->param[p_param] = p_value;
++	if (p_param == RSE::LIGHT_PARAM_RANGE || p_param == RSE::LIGHT_PARAM_SPOT_ANGLE) {
++		l->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT);
++	}
++}
++
++AABB LightStorage::light_get_aabb(RID p_light) const {
++	DummyLight *l = light_owner.get_or_null(p_light);
++	if (!l || l->type == RSE::LIGHT_DIRECTIONAL) {
++		return AABB();
++	}
++	float r = l->param[RSE::LIGHT_PARAM_RANGE];
++	return AABB(-Vector3(r, r, r), Vector3(r, r, r) * 2);
++}
++
+ /* LIGHTMAP API */
+ 
+ RID LightStorage::lightmap_allocate() {
+diff --git a/servers/rendering/dummy/storage/light_storage.h b/servers/rendering/dummy/storage/light_storage.h
+index 6be1c0b..4cac87e 100644
+--- a/servers/rendering/dummy/storage/light_storage.h
++++ b/servers/rendering/dummy/storage/light_storage.h
+@@ -32,12 +32,56 @@
+ 
+ #include "core/templates/rid_owner.h"
+ #include "servers/rendering/storage/light_storage.h"
++#include "servers/rendering/storage/utilities.h"
+ 
+ namespace RendererDummy {
+ 
++struct DummyLight {
++	RSE::LightType type = RSE::LIGHT_DIRECTIONAL;
++	float param[RSE::LIGHT_PARAM_MAX] = {};
++	Color color = Color(1, 1, 1);
++	RID projector;
++	bool shadow = false;
++	bool negative = false;
++	bool fades = false;
++	float fade_begin = 40;
++	float fade_shadow = 50;
++	float fade_length = 10;
++	uint32_t cull_mask = 0xFFFFFFFF;
++	RSE::LightDirectionalSkyMode sky_mode = RSE::LIGHT_DIRECTIONAL_SKY_MODE_LIGHT_AND_SKY;
++	RSE::LightDirectionalShadowMode shadow_mode = RSE::LIGHT_DIRECTIONAL_SHADOW_ORTHOGONAL;
++	Vector2 area = Vector2(1, 1);
++	Dependency dependency;
++};
++
++struct DummyLightInstance {
++	RID light;
++	Transform3D transform;
++};
++
++struct DummyProbe {
++	Vector3 size = Vector3(10, 10, 10);
++	Vector3 origin;
++	float intensity = 1.0;
++	float blend = 1.0;
++	bool interior = false;
++	bool box = false;
++	RSE::ReflectionProbeAmbientMode ambient_mode = RSE::REFLECTION_PROBE_AMBIENT_ENVIRONMENT;
++	Color ambient;
++	float ambient_energy = 1.0;
++	uint32_t cull_mask = 0xFFFFFFFF;
++	Dependency dependency;
++};
++
+ class LightStorage : public RendererLightStorage {
+ private:
+ 	static LightStorage *singleton;
++
++	mutable RID_Owner<DummyLight, true> light_owner;
++	mutable RID_Owner<DummyLightInstance> light_instance_owner;
++	mutable RID_Owner<DummyProbe, true> probe_owner;
++
++	void _new_light(RID p_rid, RSE::LightType p_type);
+ 	/* LIGHTMAP */
+ 	struct Lightmap {
+ 		// dummy lightmap, no data
+@@ -61,24 +105,41 @@ public:
+ 	bool free(RID p_rid);
+ 	/* Light API */
+ 
+-	virtual RID directional_light_allocate() override { return RID(); }
+-	virtual void directional_light_initialize(RID p_rid) override {}
+-	virtual RID omni_light_allocate() override { return RID(); }
+-	virtual void omni_light_initialize(RID p_rid) override {}
+-	virtual RID spot_light_allocate() override { return RID(); }
+-	virtual void spot_light_initialize(RID p_rid) override {}
+-	virtual RID area_light_allocate() override { return RID(); }
+-	virtual void area_light_initialize(RID p_rid) override {}
+-
+-	virtual void light_free(RID p_rid) override {}
+-
+-	virtual void light_set_color(RID p_light, const Color &p_color) override {}
+-	virtual void light_set_param(RID p_light, RSE::LightParam p_param, float p_value) override {}
+-	virtual void light_set_shadow(RID p_light, bool p_enabled) override {}
+-	virtual void light_set_projector(RID p_light, RID p_texture) override {}
+-	virtual void light_set_negative(RID p_light, bool p_enable) override {}
+-	virtual void light_set_cull_mask(RID p_light, uint32_t p_mask) override {}
+-	virtual void light_set_distance_fade(RID p_light, bool p_enabled, float p_begin, float p_shadow, float p_length) override {}
++	DummyLight *get_light(RID p_rid) const { return light_owner.get_or_null(p_rid); }
++	bool owns_light(RID p_rid) const { return light_owner.owns(p_rid); }
++	DummyLightInstance *get_light_instance(RID p_rid) const { return light_instance_owner.get_or_null(p_rid); }
++	DummyProbe *get_probe(RID p_rid) const { return probe_owner.get_or_null(p_rid); }
++	bool owns_probe(RID p_rid) const { return probe_owner.owns(p_rid); }
++
++	virtual RID directional_light_allocate() override { return light_owner.allocate_rid(); }
++	virtual void directional_light_initialize(RID p_rid) override { _new_light(p_rid, RSE::LIGHT_DIRECTIONAL); }
++	virtual RID omni_light_allocate() override { return light_owner.allocate_rid(); }
++	virtual void omni_light_initialize(RID p_rid) override { _new_light(p_rid, RSE::LIGHT_OMNI); }
++	virtual RID spot_light_allocate() override { return light_owner.allocate_rid(); }
++	virtual void spot_light_initialize(RID p_rid) override { _new_light(p_rid, RSE::LIGHT_SPOT); }
++	virtual RID area_light_allocate() override { return light_owner.allocate_rid(); }
++	virtual void area_light_initialize(RID p_rid) override { _new_light(p_rid, RSE::LIGHT_AREA); }
++
++	virtual void light_free(RID p_rid) override;
++
++	template <typename T>
++	void _set(RID p_light, T DummyLight::*p_what, const T &p_value) {
++		DummyLight *l = light_owner.get_or_null(p_light);
++		ERR_FAIL_NULL(l);
++		l->*p_what = p_value;
++	}
++	virtual void light_set_color(RID p_light, const Color &p_color) override { _set(p_light, &DummyLight::color, p_color); }
++	virtual void light_set_param(RID p_light, RSE::LightParam p_param, float p_value) override;
++	virtual void light_set_shadow(RID p_light, bool p_enabled) override { _set(p_light, &DummyLight::shadow, p_enabled); }
++	virtual void light_set_projector(RID p_light, RID p_texture) override { _set(p_light, &DummyLight::projector, p_texture); }
++	virtual void light_set_negative(RID p_light, bool p_enable) override { _set(p_light, &DummyLight::negative, p_enable); }
++	virtual void light_set_cull_mask(RID p_light, uint32_t p_mask) override { _set(p_light, &DummyLight::cull_mask, p_mask); }
++	virtual void light_set_distance_fade(RID p_light, bool p_enabled, float p_begin, float p_shadow, float p_length) override {
++		_set(p_light, &DummyLight::fades, p_enabled);
++		_set(p_light, &DummyLight::fade_begin, p_begin);
++		_set(p_light, &DummyLight::fade_shadow, p_shadow);
++		_set(p_light, &DummyLight::fade_length, p_length);
++	}
+ 	virtual void light_set_reverse_cull_face_mode(RID p_light, bool p_enabled) override {}
+ 	virtual void light_set_shadow_caster_mask(RID p_light, uint32_t p_caster_mask) override {}
+ 	virtual uint32_t light_get_shadow_caster_mask(RID p_light) const override { return 0xFFFFFFFF; }
+@@ -89,17 +150,23 @@ public:
+ 
+ 	virtual void light_omni_set_shadow_mode(RID p_light, RSE::LightOmniShadowMode p_mode) override {}
+ 
+-	virtual void light_directional_set_shadow_mode(RID p_light, RSE::LightDirectionalShadowMode p_mode) override {}
++	virtual void light_directional_set_shadow_mode(RID p_light, RSE::LightDirectionalShadowMode p_mode) override { _set(p_light, &DummyLight::shadow_mode, p_mode); }
+ 	virtual void light_directional_set_blend_splits(RID p_light, bool p_enable) override {}
+ 	virtual bool light_directional_get_blend_splits(RID p_light) const override { return false; }
+-	virtual void light_directional_set_sky_mode(RID p_light, RSE::LightDirectionalSkyMode p_mode) override {}
+-	virtual RSE::LightDirectionalSkyMode light_directional_get_sky_mode(RID p_light) const override { return RSE::LIGHT_DIRECTIONAL_SKY_MODE_LIGHT_AND_SKY; }
++	virtual void light_directional_set_sky_mode(RID p_light, RSE::LightDirectionalSkyMode p_mode) override { _set(p_light, &DummyLight::sky_mode, p_mode); }
++	virtual RSE::LightDirectionalSkyMode light_directional_get_sky_mode(RID p_light) const override {
++		DummyLight *l = light_owner.get_or_null(p_light);
++		return l ? l->sky_mode : RSE::LIGHT_DIRECTIONAL_SKY_MODE_LIGHT_AND_SKY;
++	}
+ 
+ 	virtual RSE::LightDirectionalShadowMode light_directional_get_shadow_mode(RID p_light) override { return RSE::LIGHT_DIRECTIONAL_SHADOW_ORTHOGONAL; }
+ 	virtual RSE::LightOmniShadowMode light_omni_get_shadow_mode(RID p_light) override { return RSE::LIGHT_OMNI_SHADOW_DUAL_PARABOLOID; }
+ 
+-	virtual void light_area_set_size(RID p_light, const Vector2 &p_size) override {}
+-	virtual Vector2 light_area_get_size(RID p_light) const override { return Vector2(); }
++	virtual void light_area_set_size(RID p_light, const Vector2 &p_size) override { _set(p_light, &DummyLight::area, p_size); }
++	virtual Vector2 light_area_get_size(RID p_light) const override {
++		DummyLight *l = light_owner.get_or_null(p_light);
++		return l ? l->area : Vector2();
++	}
+ 	virtual void light_area_set_normalize_energy(RID p_light, bool p_enabled) override {}
+ 	virtual bool light_area_get_normalize_energy(RID p_light) const override { return true; }
+ 	virtual void light_area_set_texture(RID p_light, RID p_texture) override {}
+@@ -108,10 +175,19 @@ public:
+ 	virtual bool light_has_shadow(RID p_light) const override { return false; }
+ 	virtual bool light_has_projector(RID p_light) const override { return false; }
+ 
+-	virtual RSE::LightType light_get_type(RID p_light) const override { return RSE::LIGHT_OMNI; }
+-	virtual AABB light_get_aabb(RID p_light) const override { return AABB(); }
+-	virtual float light_get_param(RID p_light, RSE::LightParam p_param) override { return 0.0; }
+-	virtual Color light_get_color(RID p_light) override { return Color(); }
++	virtual RSE::LightType light_get_type(RID p_light) const override {
++		DummyLight *l = light_owner.get_or_null(p_light);
++		return l ? l->type : RSE::LIGHT_OMNI;
++	}
++	virtual AABB light_get_aabb(RID p_light) const override;
++	virtual float light_get_param(RID p_light, RSE::LightParam p_param) override {
++		DummyLight *l = light_owner.get_or_null(p_light);
++		return l ? l->param[p_param] : 0.0;
++	}
++	virtual Color light_get_color(RID p_light) override {
++		DummyLight *l = light_owner.get_or_null(p_light);
++		return l ? l->color : Color();
++	}
+ 	virtual bool light_get_reverse_cull_face_mode(RID p_light) const override { return false; }
+ 	virtual RSE::LightBakeMode light_get_bake_mode(RID p_light) override { return RSE::LIGHT_BAKE_DISABLED; }
+ 	virtual uint32_t light_get_max_sdfgi_cascade(RID p_light) override { return 0; }
+@@ -120,38 +196,61 @@ public:
+ 
+ 	/* LIGHT INSTANCE API */
+ 
+-	RID light_instance_create(RID p_light) override { return RID(); }
+-	void light_instance_free(RID p_light) override {}
+-	void light_instance_set_transform(RID p_light_instance, const Transform3D &p_transform) override {}
++	RID light_instance_create(RID p_light) override {
++		DummyLightInstance i;
++		i.light = p_light;
++		return light_instance_owner.make_rid(i);
++	}
++	void light_instance_free(RID p_light) override { light_instance_owner.free(p_light); }
++	void light_instance_set_transform(RID p_light_instance, const Transform3D &p_transform) override {
++		DummyLightInstance *i = light_instance_owner.get_or_null(p_light_instance);
++		ERR_FAIL_NULL(i);
++		i->transform = p_transform;
++	}
+ 	void light_instance_set_aabb(RID p_light_instance, const AABB &p_aabb) override {}
+ 	void light_instance_set_shadow_transform(RID p_light_instance, const Projection &p_projection, const Transform3D &p_transform, float p_far, float p_split, int p_pass, float p_shadow_texel_size, float p_bias_scale = 1.0, float p_range_begin = 0, const Vector2 &p_uv_scale = Vector2()) override {}
+ 	void light_instance_mark_visible(RID p_light_instance) override {}
+ 	virtual bool light_instance_is_shadow_visible_at_position(RID p_light_instance, const Vector3 &p_position) const override { return false; }
+ 
+ 	/* PROBE API */
+-	virtual RID reflection_probe_allocate() override { return RID(); }
+-	virtual void reflection_probe_initialize(RID p_rid) override {}
+-	virtual void reflection_probe_free(RID p_rid) override {}
+-
++	virtual RID reflection_probe_allocate() override { return probe_owner.allocate_rid(); }
++	virtual void reflection_probe_initialize(RID p_rid) override { probe_owner.initialize_rid(p_rid, DummyProbe()); }
++	virtual void reflection_probe_free(RID p_rid) override {
++		DummyProbe *p = probe_owner.get_or_null(p_rid);
++		ERR_FAIL_NULL(p);
++		p->dependency.deleted_notify(p_rid);
++		probe_owner.free(p_rid);
++	}
++
++	template <typename T>
++	void _set_probe(RID p_probe, T DummyProbe::*p_what, const T &p_value) {
++		DummyProbe *p = probe_owner.get_or_null(p_probe);
++		ERR_FAIL_NULL(p);
++		p->*p_what = p_value;
++		p->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_AABB);
++	}
+ 	virtual void reflection_probe_set_update_mode(RID p_probe, RSE::ReflectionProbeUpdateMode p_mode) override {}
+-	virtual void reflection_probe_set_intensity(RID p_probe, float p_intensity) override {}
+-	virtual void reflection_probe_set_blend_distance(RID p_probe, float p_blend_distance) override {}
+-	virtual void reflection_probe_set_ambient_mode(RID p_probe, RSE::ReflectionProbeAmbientMode p_mode) override {}
+-	virtual void reflection_probe_set_ambient_color(RID p_probe, const Color &p_color) override {}
+-	virtual void reflection_probe_set_ambient_energy(RID p_probe, float p_energy) override {}
++	virtual void reflection_probe_set_intensity(RID p_probe, float p_intensity) override { _set_probe(p_probe, &DummyProbe::intensity, p_intensity); }
++	virtual void reflection_probe_set_blend_distance(RID p_probe, float p_blend_distance) override { _set_probe(p_probe, &DummyProbe::blend, p_blend_distance); }
++	virtual void reflection_probe_set_ambient_mode(RID p_probe, RSE::ReflectionProbeAmbientMode p_mode) override { _set_probe(p_probe, &DummyProbe::ambient_mode, p_mode); }
++	virtual void reflection_probe_set_ambient_color(RID p_probe, const Color &p_color) override { _set_probe(p_probe, &DummyProbe::ambient, p_color); }
++	virtual void reflection_probe_set_ambient_energy(RID p_probe, float p_energy) override { _set_probe(p_probe, &DummyProbe::ambient_energy, p_energy); }
+ 	virtual void reflection_probe_set_max_distance(RID p_probe, float p_distance) override {}
+-	virtual void reflection_probe_set_size(RID p_probe, const Vector3 &p_size) override {}
+-	virtual void reflection_probe_set_origin_offset(RID p_probe, const Vector3 &p_offset) override {}
+-	virtual void reflection_probe_set_as_interior(RID p_probe, bool p_enable) override {}
+-	virtual void reflection_probe_set_enable_box_projection(RID p_probe, bool p_enable) override {}
++	virtual void reflection_probe_set_size(RID p_probe, const Vector3 &p_size) override { _set_probe(p_probe, &DummyProbe::size, p_size); }
++	virtual void reflection_probe_set_origin_offset(RID p_probe, const Vector3 &p_offset) override { _set_probe(p_probe, &DummyProbe::origin, p_offset); }
++	virtual void reflection_probe_set_as_interior(RID p_probe, bool p_enable) override { _set_probe(p_probe, &DummyProbe::interior, p_enable); }
++	virtual void reflection_probe_set_enable_box_projection(RID p_probe, bool p_enable) override { _set_probe(p_probe, &DummyProbe::box, p_enable); }
+ 	virtual void reflection_probe_set_enable_shadows(RID p_probe, bool p_enable) override {}
+-	virtual void reflection_probe_set_cull_mask(RID p_probe, uint32_t p_layers) override {}
++	virtual void reflection_probe_set_cull_mask(RID p_probe, uint32_t p_layers) override { _set_probe(p_probe, &DummyProbe::cull_mask, p_layers); }
+ 	virtual void reflection_probe_set_reflection_mask(RID p_probe, uint32_t p_layers) override {}
+ 	virtual void reflection_probe_set_resolution(RID p_probe, int p_resolution) override {}
+ 	virtual void reflection_probe_set_mesh_lod_threshold(RID p_probe, float p_ratio) override {}
+ 	virtual float reflection_probe_get_mesh_lod_threshold(RID p_probe) const override { return 0.0; }
+ 
+-	virtual AABB reflection_probe_get_aabb(RID p_probe) const override { return AABB(); }
++	virtual AABB reflection_probe_get_aabb(RID p_probe) const override {
++		DummyProbe *p = probe_owner.get_or_null(p_probe);
++		return p ? AABB(-p->size / 2, p->size) : AABB();
++	}
+ 	virtual RSE::ReflectionProbeUpdateMode reflection_probe_get_update_mode(RID p_probe) const override { return RSE::REFLECTION_PROBE_UPDATE_ONCE; }
+ 	virtual uint32_t reflection_probe_get_cull_mask(RID p_probe) const override { return 0; }
+ 	virtual uint32_t reflection_probe_get_reflection_mask(RID p_probe) const override { return 0; }
+diff --git a/servers/rendering/dummy/storage/material_storage.cpp b/servers/rendering/dummy/storage/material_storage.cpp
+index 88dbe41..4fb238a 100644
+--- a/servers/rendering/dummy/storage/material_storage.cpp
++++ b/servers/rendering/dummy/storage/material_storage.cpp
+@@ -155,12 +155,18 @@ void MaterialStorage::shader_free(RID p_rid) {
+ 	DummyShader *shader = shader_owner.get_or_null(p_rid);
+ 	ERR_FAIL_NULL(shader);
+ 
++	if (shader->drawn && free_drawn) {
++		free_drawn(shader->drawn);
++	}
+ 	shader_owner.free(p_rid);
+ }
+ 
+ void MaterialStorage::shader_set_code(RID p_shader, const String &p_code) {
+ 	DummyShader *shader = shader_owner.get_or_null(p_shader);
+ 	ERR_FAIL_NULL(shader);
++	shader->code = p_code;
++	shader->version++;
++	shader->uniforms.clear();
+ 	if (p_code.is_empty()) {
+ 		return;
+ 	}
+@@ -242,6 +248,10 @@ void MaterialStorage::material_free(RID p_rid) {
+ 	DummyMaterial *material = material_owner.get_or_null(p_rid);
+ 	ERR_FAIL_NULL(material);
+ 
++	material->dependency.deleted_notify(p_rid);
++	if (material->drawn && free_drawn) {
++		free_drawn(material->drawn);
++	}
+ 	material_owner.free(p_rid);
+ }
+ 
+@@ -250,6 +260,8 @@ void MaterialStorage::material_set_shader(RID p_material, RID p_shader) {
+ 	ERR_FAIL_NULL(material);
+ 
+ 	material->shader = p_shader;
++	material->version++;
++	material->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MATERIAL);
+ }
+ 
+ void MaterialStorage::material_set_next_pass(RID p_material, RID p_next_material) {
+@@ -257,6 +269,8 @@ void MaterialStorage::material_set_next_pass(RID p_material, RID p_next_material
+ 	ERR_FAIL_NULL(material);
+ 
+ 	material->next_pass = p_next_material;
++	material->version++;
++	material->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MATERIAL);
+ }
+ 
+ void MaterialStorage::material_get_instance_shader_parameters(RID p_material, List<InstanceShaderParam> *r_parameters) {
+diff --git a/servers/rendering/dummy/storage/material_storage.h b/servers/rendering/dummy/storage/material_storage.h
+index f9b8b53..bc9e43d 100644
+--- a/servers/rendering/dummy/storage/material_storage.h
++++ b/servers/rendering/dummy/storage/material_storage.h
+@@ -35,31 +35,41 @@
+ #include "servers/rendering/shader_compiler.h"
+ #include "servers/rendering/shader_language.h"
+ #include "servers/rendering/storage/material_storage.h"
++#include "servers/rendering/storage/utilities.h"
+ 
+ class DependencyTracker;
+ 
+ namespace RendererDummy {
+ 
++struct DummyShader {
++	HashMap<StringName, ShaderLanguage::ShaderNode::Uniform> uniforms;
++	HashMap<StringName, RID> default_textures;
++	String code;
++	uint32_t version = 0;
++	void *drawn = nullptr;
++};
++
++struct DummyMaterial {
++	RID shader;
++	RID next_pass;
++	int priority = 0;
++	HashMap<StringName, Variant> params;
++	uint32_t version = 1; // goes up with every change
++	void *drawn = nullptr; // what a renderer has made of it
++	Dependency dependency;
++};
++
+ class MaterialStorage : public RendererMaterialStorage {
+ private:
+ 	static MaterialStorage *singleton;
+ 
+ 	HashMap<StringName, RSE::GlobalShaderParameterType> global_shader_variables;
+ 
+-	struct DummyShader {
+-		HashMap<StringName, ShaderLanguage::ShaderNode::Uniform> uniforms;
+-	};
+-
+ 	mutable RID_Owner<DummyShader, true> shader_owner;
+ 
+ 	ShaderCompiler dummy_compiler;
+ 	HashSet<RID> dummy_embedded_set;
+ 
+-	struct DummyMaterial {
+-		RID shader;
+-		RID next_pass;
+-	};
+-
+ 	mutable RID_Owner<DummyMaterial, true> material_owner;
+ 
+ public:
+@@ -88,7 +98,11 @@ public:
+ 
+ 	/* SHADER API */
+ 
++	static inline void (*free_drawn)(void *p_drawn) = nullptr;
++
+ 	bool owns_shader(RID p_rid) { return shader_owner.owns(p_rid); }
++	DummyShader *get_shader(RID p_rid) const { return shader_owner.get_or_null(p_rid); }
++	DummyMaterial *get_material(RID p_rid) const { return material_owner.get_or_null(p_rid); }
+ 
+ 	virtual RID shader_allocate() override;
+ 	virtual void shader_initialize(RID p_rid, bool p_embedded) override;
+@@ -97,10 +111,18 @@ public:
+ 	virtual void shader_set_code(RID p_shader, const String &p_code) override;
+ 	virtual void shader_set_path_hint(RID p_shader, const String &p_code) override {}
+ 
+-	virtual String shader_get_code(RID p_shader) const override { return ""; }
++	virtual String shader_get_code(RID p_shader) const override {
++		DummyShader *shader = shader_owner.get_or_null(p_shader);
++		return shader ? shader->code : String();
++	}
+ 	virtual void get_shader_parameter_list(RID p_shader, List<PropertyInfo> *p_param_list) const override;
+ 
+-	virtual void shader_set_default_texture_parameter(RID p_shader, const StringName &p_name, RID p_texture, int p_index) override {}
++	virtual void shader_set_default_texture_parameter(RID p_shader, const StringName &p_name, RID p_texture, int p_index) override {
++		DummyShader *shader = shader_owner.get_or_null(p_shader);
++		ERR_FAIL_NULL(shader);
++		shader->default_textures[p_name] = p_texture;
++		shader->version++;
++	}
+ 	virtual RID shader_get_default_texture_parameter(RID p_shader, const StringName &p_name, int p_index) const override { return RID(); }
+ 	virtual Variant shader_get_parameter_default(RID p_material, const StringName &p_param) const override { return Variant(); }
+ 
+@@ -117,11 +139,29 @@ public:
+ 	virtual void material_initialize(RID p_rid) override;
+ 	virtual void material_free(RID p_rid) override;
+ 
+-	virtual void material_set_render_priority(RID p_material, int priority) override {}
++	virtual void material_set_render_priority(RID p_material, int priority) override {
++		DummyMaterial *material = material_owner.get_or_null(p_material);
++		ERR_FAIL_NULL(material);
++		material->priority = priority;
++		material->version++;
++	}
+ 	virtual void material_set_shader(RID p_shader_material, RID p_shader) override;
+ 
+-	virtual void material_set_param(RID p_material, const StringName &p_param, const Variant &p_value) override {}
+-	virtual Variant material_get_param(RID p_material, const StringName &p_param) const override { return Variant(); }
++	virtual void material_set_param(RID p_material, const StringName &p_param, const Variant &p_value) override {
++		DummyMaterial *material = material_owner.get_or_null(p_material);
++		ERR_FAIL_NULL(material);
++		if (p_value.get_type() == Variant::NIL) {
++			material->params.erase(p_param);
++		} else {
++			material->params[p_param] = p_value;
++		}
++		material->version++;
++	}
++	virtual Variant material_get_param(RID p_material, const StringName &p_param) const override {
++		DummyMaterial *material = material_owner.get_or_null(p_material);
++		const Variant *v = material ? material->params.getptr(p_param) : nullptr;
++		return v ? *v : Variant();
++	}
+ 
+ 	virtual void material_set_next_pass(RID p_material, RID p_next_material) override;
+ 
+@@ -130,7 +170,12 @@ public:
+ 	virtual RSE::CullMode material_get_cull_mode(RID p_material) const override { return RSE::CULL_MODE_DISABLED; }
+ 
+ 	virtual void material_get_instance_shader_parameters(RID p_material, List<InstanceShaderParam> *r_parameters) override;
+-	virtual void material_update_dependency(RID p_material, DependencyTracker *p_instance) override {}
++	virtual void material_update_dependency(RID p_material, DependencyTracker *p_instance) override {
++		DummyMaterial *material = material_owner.get_or_null(p_material);
++		if (material) {
++			p_instance->update_dependency(&material->dependency);
++		}
++	}
+ };
+ 
+ } // namespace RendererDummy
+diff --git a/servers/rendering/dummy/storage/mesh_storage.cpp b/servers/rendering/dummy/storage/mesh_storage.cpp
+index bb05f36..604d25f 100644
+--- a/servers/rendering/dummy/storage/mesh_storage.cpp
++++ b/servers/rendering/dummy/storage/mesh_storage.cpp
+@@ -54,21 +54,87 @@ void MeshStorage::mesh_free(RID p_rid) {
+ 	DummyMesh *mesh = mesh_owner.get_or_null(p_rid);
+ 	ERR_FAIL_NULL(mesh);
+ 	mesh->dependency.deleted_notify(p_rid);
++	for (int i = 0; i < mesh->surfaces.size(); i++) {
++		_forget_drawn(mesh, i);
++	}
+ 	mesh_owner.free(p_rid);
+ }
+ 
+ void MeshStorage::mesh_surface_remove(RID p_mesh, int p_surface) {
+ 	DummyMesh *m = mesh_owner.get_or_null(p_mesh);
+ 	ERR_FAIL_NULL(m);
+-	m->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MESH);
++	ERR_FAIL_INDEX(p_surface, m->surfaces.size());
++	_forget_drawn(m, p_surface);
++	m->drawn.remove_at(p_surface);
++	m->packed.remove_at(p_surface);
+ 	m->surfaces.remove_at(p_surface);
++	m->aabb = AABB();
++	for (int i = 0; i < m->surfaces.size(); i++) {
++		m->aabb = i ? m->aabb.merge(m->surfaces[i].aabb) : m->surfaces[i].aabb;
++	}
++	m->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MESH);
++}
++
++void MeshStorage::_forget_drawn(DummyMesh *p_mesh, int p_surface) {
++	if (p_mesh->drawn[p_surface] && free_surface) {
++		free_surface(p_mesh->drawn[p_surface]);
++		p_mesh->forgotten++;
++	}
++	p_mesh->drawn[p_surface] = nullptr;
++}
++
++void MeshStorage::_update_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data, Vector<uint8_t> RenderingServerTypes::SurfaceData::*p_part) {
++	DummyMesh *m = mesh_owner.get_or_null(p_mesh);
++	ERR_FAIL_NULL(m);
++	ERR_FAIL_INDEX(p_surface, m->surfaces.size());
++	RenderingServerTypes::SurfaceData &s = m->surfaces.write[p_surface];
++	if (s.vertex_data.is_empty() && give_surface) {
++		give_surface(m, p_surface, s);
++		m->packed[p_surface].clear();
++	}
++	ERR_FAIL_COND(p_offset < 0 || p_offset + p_data.size() > (s.*p_part).size());
++	memcpy((s.*p_part).ptrw() + p_offset, p_data.ptr(), p_data.size());
++	_forget_drawn(m, p_surface);
++}
++
++AABB MeshStorage::mesh_get_aabb(RID p_mesh, RID p_skeleton) {
++	DummyMesh *m = mesh_owner.get_or_null(p_mesh);
++	if (!m) {
++		return AABB();
++	}
++	if (m->custom_aabb != AABB()) {
++		return m->custom_aabb;
++	}
++	DummySkeleton *k = skeleton_owner.get_or_null(p_skeleton);
++	if (!k || k->size == 0) {
++		return m->aabb;
++	}
++	Vector3 middle = m->aabb.get_center(); // where the bones take it is seen when it is drawn: here there is only room for every pose
++	Vector3 around = Vector3(1, 1, 1) * m->aabb.get_longest_axis_size();
++	return AABB(middle - around, around * 2.0);
++}
++
++RID MeshStorage::mesh_instance_create(RID p_base) {
++	DummyMeshInstance mi;
++	mi.mesh = p_base;
++	DummyMesh *m = mesh_owner.get_or_null(p_base);
++	ERR_FAIL_NULL_V(m, RID());
++	mi.weights.resize_initialized(m->blend_shape_count);
++	return mesh_instance_owner.make_rid(mi);
+ }
+ 
+ void MeshStorage::mesh_clear(RID p_mesh) {
+ 	DummyMesh *m = mesh_owner.get_or_null(p_mesh);
+ 	ERR_FAIL_NULL(m);
+ 
++	for (int i = 0; i < m->surfaces.size(); i++) {
++		_forget_drawn(m, i);
++	}
+ 	m->surfaces.clear();
++	m->drawn.clear();
++	m->packed.clear();
++	m->aabb = AABB();
++	m->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MESH);
+ }
+ 
+ RID MeshStorage::_multimesh_allocate() {
+@@ -83,15 +149,172 @@ void MeshStorage::_multimesh_free(RID p_rid) {
+ 	DummyMultiMesh *multimesh = multimesh_owner.get_or_null(p_rid);
+ 	ERR_FAIL_NULL(multimesh);
+ 
++	multimesh->dependency.deleted_notify(p_rid);
+ 	multimesh_owner.free(p_rid);
+ }
+ 
++void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors, bool p_use_custom_data, bool p_use_indirect) {
++	DummyMultiMesh *m = multimesh_owner.get_or_null(p_multimesh);
++	ERR_FAIL_NULL(m);
++	bool flat = p_transform_format == RSE::MULTIMESH_TRANSFORM_2D;
++	if (m->instances == p_instances && m->flat == flat && m->colors == p_use_colors && m->custom == p_use_custom_data) {
++		return;
++	}
++	m->instances = p_instances;
++	m->flat = flat;
++	m->colors = p_use_colors;
++	m->custom = p_use_custom_data;
++	m->stride = (flat ? 8 : 12) + (p_use_colors ? 4 : 0) + (p_use_custom_data ? 4 : 0);
++	m->visible = MIN(m->visible, p_instances);
++	m->buffer = PackedFloat32Array();
++	m->buffer.resize_initialized(p_instances * m->stride);
++	m->version++;
++	m->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MULTIMESH);
++}
++
++void MeshStorage::_multimesh_set_mesh(RID p_multimesh, RID p_mesh) {
++	DummyMultiMesh *m = multimesh_owner.get_or_null(p_multimesh);
++	ERR_FAIL_NULL(m);
++	if (m->mesh != p_mesh) {
++		m->mesh = p_mesh;
++		m->version++;
++		m->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MESH);
++	}
++}
++
++static void put_rows(float *p_to, const Transform3D &p_transform) {
++	for (int i = 0; i < 3; i++) {
++		for (int j = 0; j < 3; j++) {
++			p_to[4 * i + j] = p_transform.basis.rows[i][j];
++		}
++		p_to[4 * i + 3] = p_transform.origin[i];
++	}
++}
++
++static Transform3D take_rows(const float *p_from) {
++	Transform3D t;
++	for (int i = 0; i < 3; i++) {
++		for (int j = 0; j < 3; j++) {
++			t.basis.rows[i][j] = p_from[4 * i + j];
++		}
++		t.origin[i] = p_from[4 * i + 3];
++	}
++	return t;
++}
++
++AABB MeshStorage::posed_aabb(RID p_mesh, RID p_skeleton) {
++	DummyMesh *m = mesh_owner.get_or_null(p_mesh);
++	DummySkeleton *k = skeleton_owner.get_or_null(p_skeleton);
++	if (!m || !k || k->size == 0 || m->custom_aabb != AABB()) {
++		return mesh_get_aabb(p_mesh, p_skeleton);
++	}
++	AABB all;
++	for (int i = 0; i < m->surfaces.size(); i++) {
++		const RenderingServerTypes::SurfaceData &s = m->surfaces[i];
++		AABB box;
++		bool found = false;
++		for (int j = 0; j < s.bone_aabbs.size() && s.bone_aabbs.size() <= k->size; j++) {
++			if (s.bone_aabbs[j].size != Vector3(-1, -1, -1)) { // it moves something
++				AABB one = take_rows(&k->bones[12 * j]).xform(s.mesh_to_skeleton_xform.xform(s.bone_aabbs[j]));
++				box = found ? box.merge(one) : one;
++				found = true;
++			}
++		}
++		box = found ? s.mesh_to_skeleton_xform.affine_inverse().xform(box) : s.aabb;
++		all = i ? all.merge(box) : box;
++	}
++	return all;
++}
++
++void MeshStorage::_multimesh_instance_set_transform(RID p_multimesh, int p_index, const Transform3D &p_transform) {
++	DummyMultiMesh *m = multimesh_owner.get_or_null(p_multimesh);
++	ERR_FAIL_NULL(m);
++	ERR_FAIL_INDEX(p_index, m->instances);
++	ERR_FAIL_COND(m->flat);
++	put_rows(m->buffer.ptrw() + p_index * m->stride, p_transform);
++	if (m->version++ == m->aabb_version) { // told once until somebody looks
++		m->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_AABB);
++	}
++}
++
++void MeshStorage::_multimesh_instance_set_transform_2d(RID p_multimesh, int p_index, const Transform2D &p_transform) {
++	DummyMultiMesh *m = multimesh_owner.get_or_null(p_multimesh);
++	ERR_FAIL_NULL(m);
++	ERR_FAIL_INDEX(p_index, m->instances);
++	ERR_FAIL_COND(!m->flat);
++	float *to = m->buffer.ptrw() + p_index * m->stride;
++	for (int i = 0; i < 2; i++) {
++		to[4 * i] = p_transform.columns[0][i];
++		to[4 * i + 1] = p_transform.columns[1][i];
++		to[4 * i + 2] = 0;
++		to[4 * i + 3] = p_transform.columns[2][i];
++	}
++	m->version++;
++}
++
++Transform3D MeshStorage::_multimesh_instance_get_transform(RID p_multimesh, int p_index) const {
++	DummyMultiMesh *m = multimesh_owner.get_or_null(p_multimesh);
++	ERR_FAIL_NULL_V(m, Transform3D());
++	ERR_FAIL_INDEX_V(p_index, m->instances, Transform3D());
++	ERR_FAIL_COND_V(m->flat, Transform3D());
++	return take_rows(m->buffer.ptr() + p_index * m->stride);
++}
++
++Transform2D MeshStorage::_multimesh_instance_get_transform_2d(RID p_multimesh, int p_index) const {
++	DummyMultiMesh *m = multimesh_owner.get_or_null(p_multimesh);
++	ERR_FAIL_NULL_V(m, Transform2D());
++	ERR_FAIL_INDEX_V(p_index, m->instances, Transform2D());
++	ERR_FAIL_COND_V(!m->flat, Transform2D());
++	const float *a = m->buffer.ptr() + p_index * m->stride;
++	return Transform2D(a[0], a[4], a[1], a[5], a[3], a[7]);
++}
++
++void MeshStorage::_multimesh_set_four(RID p_multimesh, int p_index, const Color &p_color, bool p_custom) {
++	DummyMultiMesh *m = multimesh_owner.get_or_null(p_multimesh);
++	ERR_FAIL_NULL(m);
++	ERR_FAIL_INDEX(p_index, m->instances);
++	ERR_FAIL_COND(!(p_custom ? m->custom : m->colors));
++	float *to = m->buffer.ptrw() + p_index * m->stride + (m->flat ? 8 : 12) + (p_custom && m->colors ? 4 : 0);
++	for (int i = 0; i < 4; i++) {
++		to[i] = p_color[i];
++	}
++}
++
++Color MeshStorage::_multimesh_get_four(RID p_multimesh, int p_index, bool p_custom) const {
++	DummyMultiMesh *m = multimesh_owner.get_or_null(p_multimesh);
++	ERR_FAIL_NULL_V(m, Color());
++	ERR_FAIL_INDEX_V(p_index, m->instances, Color());
++	ERR_FAIL_COND_V(!(p_custom ? m->custom : m->colors), Color());
++	const float *a = m->buffer.ptr() + p_index * m->stride + (m->flat ? 8 : 12) + (p_custom && m->colors ? 4 : 0);
++	return Color(a[0], a[1], a[2], a[3]);
++}
++
++AABB MeshStorage::_multimesh_get_aabb(RID p_multimesh) {
++	DummyMultiMesh *m = multimesh_owner.get_or_null(p_multimesh);
++	ERR_FAIL_NULL_V(m, AABB());
++	if (m->custom_aabb != AABB()) {
++		return m->custom_aabb;
++	}
++	if (m->aabb_version != m->version) {
++		m->aabb_version = m->version;
++		AABB one = mesh_get_aabb(m->mesh);
++		int many = m->visible >= 0 ? m->visible : m->instances;
++		m->aabb = AABB();
++		for (int i = 0; i < many && !m->flat; i++) {
++			AABB there = take_rows(m->buffer.ptr() + i * m->stride).xform(one);
++			m->aabb = i ? m->aabb.merge(there) : there;
++		}
++	}
++	return m->aabb;
++}
++
+ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_buffer) {
+-	DummyMultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+-	ERR_FAIL_NULL(multimesh);
+-	multimesh->buffer.resize(p_buffer.size());
+-	float *cache_data = multimesh->buffer.ptrw();
+-	memcpy(cache_data, p_buffer.ptr(), p_buffer.size() * sizeof(float));
++	DummyMultiMesh *m = multimesh_owner.get_or_null(p_multimesh);
++	ERR_FAIL_NULL(m);
++	m->buffer.resize(p_buffer.size());
++	memcpy(m->buffer.ptrw(), p_buffer.ptr(), p_buffer.size() * sizeof(float));
++	m->version++;
++	m->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_AABB);
+ }
+ 
+ Vector<float> MeshStorage::_multimesh_get_buffer(RID p_multimesh) const {
+@@ -100,3 +323,39 @@ Vector<float> MeshStorage::_multimesh_get_buffer(RID p_multimesh) const {
+ 
+ 	return multimesh->buffer;
+ }
++
++void MeshStorage::skeleton_free(RID p_rid) {
++	DummySkeleton *k = skeleton_owner.get_or_null(p_rid);
++	ERR_FAIL_NULL(k);
++	k->dependency.deleted_notify(p_rid);
++	skeleton_owner.free(p_rid);
++}
++
++void MeshStorage::skeleton_allocate_data(RID p_skeleton, int p_bones, bool p_2d_skeleton) {
++	DummySkeleton *k = skeleton_owner.get_or_null(p_skeleton);
++	ERR_FAIL_NULL(k);
++	if (k->size == p_bones && k->flat == p_2d_skeleton) {
++		return;
++	}
++	k->size = p_bones;
++	k->flat = p_2d_skeleton;
++	k->bones.clear();
++	k->bones.resize_initialized(p_bones * 12);
++	k->version++;
++	k->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_SKELETON_DATA);
++}
++
++void MeshStorage::skeleton_bone_set_transform(RID p_skeleton, int p_bone, const Transform3D &p_transform) {
++	DummySkeleton *k = skeleton_owner.get_or_null(p_skeleton);
++	ERR_FAIL_NULL(k);
++	ERR_FAIL_INDEX(p_bone, k->size);
++	put_rows(&k->bones[12 * p_bone], p_transform);
++	k->version++;
++}
++
++Transform3D MeshStorage::skeleton_bone_get_transform(RID p_skeleton, int p_bone) const {
++	DummySkeleton *k = skeleton_owner.get_or_null(p_skeleton);
++	ERR_FAIL_NULL_V(k, Transform3D());
++	ERR_FAIL_INDEX_V(p_bone, k->size, Transform3D());
++	return take_rows(&k->bones[12 * p_bone]);
++}
+diff --git a/servers/rendering/dummy/storage/mesh_storage.h b/servers/rendering/dummy/storage/mesh_storage.h
+index e2b86e8..a57f3bb 100644
+--- a/servers/rendering/dummy/storage/mesh_storage.h
++++ b/servers/rendering/dummy/storage/mesh_storage.h
+@@ -37,23 +37,58 @@ namespace RendererDummy {
+ 
+ struct DummyMesh {
+ 	Vector<RenderingServerTypes::SurfaceData> surfaces;
+-	int blend_shape_count;
+-	RSE::BlendShapeMode blend_shape_mode;
++	LocalVector<void *> drawn; // what a renderer has made of each surface
++	LocalVector<Vector<uint8_t>> packed; // the numbers of a surface, pressed together
++	uint32_t forgotten = 0; // how often what was made of it had to go because the game changed it
++	int blend_shape_count = 0;
++	RSE::BlendShapeMode blend_shape_mode = RSE::BLEND_SHAPE_MODE_NORMALIZED;
+ 	PackedFloat32Array blend_shape_values;
++	AABB aabb;
++	AABB custom_aabb;
+ 	Dependency dependency;
+ };
+ 
++struct DummySkeleton {
++	LocalVector<float> bones; // three rows of four for each
++	int size = 0;
++	bool flat = false;
++	uint32_t version = 0;
++	Dependency dependency;
++};
++
++struct DummyMultiMesh {
++	RID mesh;
++	int instances = 0;
++	int visible = -1;
++	bool flat = false;
++	bool colors = false;
++	bool custom = false;
++	uint32_t stride = 12;
++	PackedFloat32Array buffer;
++	AABB aabb;
++	AABB custom_aabb;
++	uint32_t version = 0;
++	uint32_t aabb_version = 0;
++	Dependency dependency;
++};
++
++struct DummyMeshInstance {
++	RID mesh;
++	RID skeleton;
++	LocalVector<float> weights; // of the blend shapes
++	uint32_t version = 0;
++};
++
+ class MeshStorage : public RendererMeshStorage {
+ private:
+ 	static MeshStorage *singleton;
+ 
+ 	mutable RID_Owner<DummyMesh, true> mesh_owner;
+-
+-	struct DummyMultiMesh {
+-		PackedFloat32Array buffer;
+-	};
+-
+ 	mutable RID_Owner<DummyMultiMesh, true> multimesh_owner;
++	mutable RID_Owner<DummySkeleton, true> skeleton_owner;
++	mutable RID_Owner<DummyMeshInstance> mesh_instance_owner;
++
++	void _forget_drawn(DummyMesh *p_mesh, int p_surface);
+ 
+ public:
+ 	static MeshStorage *get_singleton() { return singleton; }
+@@ -62,8 +97,17 @@ public:
+ 	~MeshStorage();
+ 
+ 	/* MESH API */
++	static inline void (*keep_surface)(RID p_mesh, RenderingServerTypes::SurfaceData &r_surface, void *&r_drawn) = nullptr; // a renderer may take the numbers out of a new surface
++	static inline void (*give_surface)(const DummyMesh *p_mesh, int p_surface, RenderingServerTypes::SurfaceData &r_surface) = nullptr; // and puts them back when somebody asks
++	static inline void (*free_surface)(void *p_drawn) = nullptr;
++
+ 	DummyMesh *get_mesh(RID p_rid) { return mesh_owner.get_or_null(p_rid); }
++	LocalVector<RID> get_meshes() const { return mesh_owner.get_owned_list(); }
+ 	bool owns_mesh(RID p_rid) { return mesh_owner.owns(p_rid); }
++	DummySkeleton *get_skeleton(RID p_rid) { return skeleton_owner.get_or_null(p_rid); }
++	bool owns_skeleton(RID p_rid) { return skeleton_owner.owns(p_rid); }
++	DummyMultiMesh *get_multimesh(RID p_rid) { return multimesh_owner.get_or_null(p_rid); }
++	DummyMeshInstance *get_mesh_instance(RID p_rid) { return mesh_instance_owner.get_or_null(p_rid); }
+ 
+ 	virtual RID mesh_allocate() override;
+ 	virtual void mesh_initialize(RID p_rid) override;
+@@ -74,7 +118,10 @@ public:
+ 		ERR_FAIL_NULL(m);
+ 		m->blend_shape_count = p_blend_shape_count;
+ 	}
+-	virtual bool mesh_needs_instance(RID p_mesh, bool p_has_skeleton) override { return false; }
++	virtual bool mesh_needs_instance(RID p_mesh, bool p_has_skeleton) override {
++		DummyMesh *m = mesh_owner.get_or_null(p_mesh);
++		return m && m->blend_shape_count > 0;
++	}
+ 
+ 	virtual void mesh_add_surface(RID p_mesh, const RenderingServerTypes::SurfaceData &p_surface) override {
+ 		DummyMesh *m = mesh_owner.get_or_null(p_mesh);
+@@ -96,6 +143,12 @@ public:
+ 		s->blend_shape_data = p_surface.blend_shape_data;
+ 		s->uv_scale = p_surface.uv_scale;
+ 		s->material = p_surface.material;
++		m->aabb = m->surfaces.size() == 1 ? s->aabb : m->aabb.merge(s->aabb);
++		m->drawn.push_back(nullptr);
++		m->packed.push_back(Vector<uint8_t>());
++		if (keep_surface) {
++			keep_surface(p_mesh, *s, m->drawn[m->drawn.size() - 1]);
++		}
+ 		m->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MESH);
+ 	}
+ 
+@@ -117,10 +170,11 @@ public:
+ 		return m->blend_shape_mode;
+ 	}
+ 
+-	virtual void mesh_surface_update_vertex_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) override {}
+-	virtual void mesh_surface_update_attribute_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) override {}
+-	virtual void mesh_surface_update_skin_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) override {}
+-	virtual void mesh_surface_update_index_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) override {}
++	void _update_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data, Vector<uint8_t> RenderingServerTypes::SurfaceData::*p_part);
++	virtual void mesh_surface_update_vertex_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) override { _update_region(p_mesh, p_surface, p_offset, p_data, &RenderingServerTypes::SurfaceData::vertex_data); }
++	virtual void mesh_surface_update_attribute_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) override { _update_region(p_mesh, p_surface, p_offset, p_data, &RenderingServerTypes::SurfaceData::attribute_data); }
++	virtual void mesh_surface_update_skin_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) override { _update_region(p_mesh, p_surface, p_offset, p_data, &RenderingServerTypes::SurfaceData::skin_data); }
++	virtual void mesh_surface_update_index_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) override { _update_region(p_mesh, p_surface, p_offset, p_data, &RenderingServerTypes::SurfaceData::index_data); }
+ 
+ 	virtual void mesh_surface_set_material(RID p_mesh, int p_surface, RID p_material) override {
+ 		DummyMesh *m = mesh_owner.get_or_null(p_mesh);
+@@ -143,6 +197,9 @@ public:
+ 		ERR_FAIL_NULL_V(m, RenderingServerTypes::SurfaceData());
+ 		ERR_FAIL_INDEX_V(p_surface, m->surfaces.size(), RenderingServerTypes::SurfaceData());
+ 		RenderingServerTypes::SurfaceData s = m->surfaces[p_surface];
++		if (s.vertex_data.is_empty() && give_surface) {
++			give_surface(m, p_surface, s);
++		}
+ 		return s;
+ 	}
+ 
+@@ -157,9 +214,18 @@ public:
+ 		return m->surfaces.size();
+ 	}
+ 
+-	virtual void mesh_set_custom_aabb(RID p_mesh, const AABB &p_aabb) override {}
+-	virtual AABB mesh_get_custom_aabb(RID p_mesh) const override { return AABB(); }
+-	virtual AABB mesh_get_aabb(RID p_mesh, RID p_skeleton = RID()) override { return AABB(); }
++	virtual void mesh_set_custom_aabb(RID p_mesh, const AABB &p_aabb) override {
++		DummyMesh *m = mesh_owner.get_or_null(p_mesh);
++		ERR_FAIL_NULL(m);
++		m->custom_aabb = p_aabb;
++		m->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_AABB);
++	}
++	virtual AABB mesh_get_custom_aabb(RID p_mesh) const override {
++		DummyMesh *m = mesh_owner.get_or_null(p_mesh);
++		return m ? m->custom_aabb : AABB();
++	}
++	virtual AABB mesh_get_aabb(RID p_mesh, RID p_skeleton = RID()) override;
++	AABB posed_aabb(RID p_mesh, RID p_skeleton); // as its bones lie now
+ 
+ 	virtual void mesh_set_path(RID p_mesh, const String &p_path) override {}
+ 	virtual String mesh_get_path(RID p_mesh) const override { return String(); }
+@@ -172,11 +238,22 @@ public:
+ 
+ 	/* MESH INSTANCE */
+ 
+-	virtual RID mesh_instance_create(RID p_base) override { return RID(); }
+-	virtual void mesh_instance_free(RID p_rid) override {}
++	virtual RID mesh_instance_create(RID p_base) override;
++	virtual void mesh_instance_free(RID p_rid) override { mesh_instance_owner.free(p_rid); }
+ 
+-	virtual void mesh_instance_set_skeleton(RID p_mesh_instance, RID p_skeleton) override {}
+-	virtual void mesh_instance_set_blend_shape_weight(RID p_mesh_instance, int p_shape, float p_weight) override {}
++	virtual void mesh_instance_set_skeleton(RID p_mesh_instance, RID p_skeleton) override {
++		DummyMeshInstance *mi = mesh_instance_owner.get_or_null(p_mesh_instance);
++		if (mi) {
++			mi->skeleton = p_skeleton;
++		}
++	}
++	virtual void mesh_instance_set_blend_shape_weight(RID p_mesh_instance, int p_shape, float p_weight) override {
++		DummyMeshInstance *mi = mesh_instance_owner.get_or_null(p_mesh_instance);
++		if (mi && p_shape >= 0 && p_shape < (int)mi->weights.size()) {
++			mi->weights[p_shape] = p_weight;
++			mi->version++;
++		}
++	}
+ 	virtual void mesh_instance_check_for_update(RID p_mesh_instance) override {}
+ 	virtual void mesh_instance_set_canvas_item_transform(RID p_mesh_instance, const Transform2D &p_transform) override {}
+ 	virtual void update_mesh_instances() override {}
+@@ -189,49 +266,83 @@ public:
+ 	virtual void _multimesh_initialize(RID p_rid) override;
+ 	virtual void _multimesh_free(RID p_rid) override;
+ 
+-	virtual void _multimesh_allocate_data(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors = false, bool p_use_custom_data = false, bool p_use_indirect = false) override {}
+-	virtual int _multimesh_get_instance_count(RID p_multimesh) const override { return 0; }
++	virtual void _multimesh_allocate_data(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors = false, bool p_use_custom_data = false, bool p_use_indirect = false) override;
++	virtual int _multimesh_get_instance_count(RID p_multimesh) const override {
++		DummyMultiMesh *m = multimesh_owner.get_or_null(p_multimesh);
++		return m ? m->instances : 0;
++	}
+ 
+-	virtual void _multimesh_set_mesh(RID p_multimesh, RID p_mesh) override {}
+-	virtual void _multimesh_instance_set_transform(RID p_multimesh, int p_index, const Transform3D &p_transform) override {}
+-	virtual void _multimesh_instance_set_transform_2d(RID p_multimesh, int p_index, const Transform2D &p_transform) override {}
+-	virtual void _multimesh_instance_set_color(RID p_multimesh, int p_index, const Color &p_color) override {}
+-	virtual void _multimesh_instance_set_custom_data(RID p_multimesh, int p_index, const Color &p_color) override {}
++	virtual void _multimesh_set_mesh(RID p_multimesh, RID p_mesh) override;
++	virtual void _multimesh_instance_set_transform(RID p_multimesh, int p_index, const Transform3D &p_transform) override;
++	virtual void _multimesh_instance_set_transform_2d(RID p_multimesh, int p_index, const Transform2D &p_transform) override;
++	virtual void _multimesh_instance_set_color(RID p_multimesh, int p_index, const Color &p_color) override { _multimesh_set_four(p_multimesh, p_index, p_color, false); }
++	virtual void _multimesh_instance_set_custom_data(RID p_multimesh, int p_index, const Color &p_color) override { _multimesh_set_four(p_multimesh, p_index, p_color, true); }
++	void _multimesh_set_four(RID p_multimesh, int p_index, const Color &p_color, bool p_custom);
++	Color _multimesh_get_four(RID p_multimesh, int p_index, bool p_custom) const;
+ 
+-	virtual void _multimesh_set_custom_aabb(RID p_multimesh, const AABB &p_aabb) override {}
+-	virtual AABB _multimesh_get_custom_aabb(RID p_multimesh) const override { return AABB(); }
++	virtual void _multimesh_set_custom_aabb(RID p_multimesh, const AABB &p_aabb) override {
++		DummyMultiMesh *m = multimesh_owner.get_or_null(p_multimesh);
++		ERR_FAIL_NULL(m);
++		m->custom_aabb = p_aabb;
++		m->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_AABB);
++	}
++	virtual AABB _multimesh_get_custom_aabb(RID p_multimesh) const override {
++		DummyMultiMesh *m = multimesh_owner.get_or_null(p_multimesh);
++		return m ? m->custom_aabb : AABB();
++	}
+ 
+-	virtual RID _multimesh_get_mesh(RID p_multimesh) const override { return RID(); }
+-	virtual AABB _multimesh_get_aabb(RID p_multimesh) override { return AABB(); }
++	virtual RID _multimesh_get_mesh(RID p_multimesh) const override {
++		DummyMultiMesh *m = multimesh_owner.get_or_null(p_multimesh);
++		return m ? m->mesh : RID();
++	}
++	virtual AABB _multimesh_get_aabb(RID p_multimesh) override;
+ 
+-	virtual Transform3D _multimesh_instance_get_transform(RID p_multimesh, int p_index) const override { return Transform3D(); }
+-	virtual Transform2D _multimesh_instance_get_transform_2d(RID p_multimesh, int p_index) const override { return Transform2D(); }
+-	virtual Color _multimesh_instance_get_color(RID p_multimesh, int p_index) const override { return Color(); }
+-	virtual Color _multimesh_instance_get_custom_data(RID p_multimesh, int p_index) const override { return Color(); }
++	virtual Transform3D _multimesh_instance_get_transform(RID p_multimesh, int p_index) const override;
++	virtual Transform2D _multimesh_instance_get_transform_2d(RID p_multimesh, int p_index) const override;
++	virtual Color _multimesh_instance_get_color(RID p_multimesh, int p_index) const override { return _multimesh_get_four(p_multimesh, p_index, false); }
++	virtual Color _multimesh_instance_get_custom_data(RID p_multimesh, int p_index) const override { return _multimesh_get_four(p_multimesh, p_index, true); }
+ 	virtual void _multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_buffer) override;
+ 	virtual RID _multimesh_get_command_buffer_rd_rid(RID p_multimesh) const override { return RID(); }
+ 	virtual RID _multimesh_get_buffer_rd_rid(RID p_multimesh) const override { return RID(); }
+ 	virtual Vector<float> _multimesh_get_buffer(RID p_multimesh) const override;
+ 
+-	virtual void _multimesh_set_visible_instances(RID p_multimesh, int p_visible) override {}
+-	virtual int _multimesh_get_visible_instances(RID p_multimesh) const override { return 0; }
++	virtual void _multimesh_set_visible_instances(RID p_multimesh, int p_visible) override {
++		DummyMultiMesh *m = multimesh_owner.get_or_null(p_multimesh);
++		ERR_FAIL_NULL(m);
++		if (m->visible != p_visible) {
++			m->visible = p_visible;
++			m->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MULTIMESH_VISIBLE_INSTANCES);
++		}
++	}
++	virtual int _multimesh_get_visible_instances(RID p_multimesh) const override {
++		DummyMultiMesh *m = multimesh_owner.get_or_null(p_multimesh);
++		return m ? m->visible : 0;
++	}
+ 
+ 	MultiMeshInterpolator *_multimesh_get_interpolator(RID p_multimesh) const override { return nullptr; }
+ 
+ 	/* SKELETON API */
+ 
+-	virtual RID skeleton_allocate() override { return RID(); }
+-	virtual void skeleton_initialize(RID p_rid) override {}
+-	virtual void skeleton_free(RID p_rid) override {}
+-	virtual void skeleton_allocate_data(RID p_skeleton, int p_bones, bool p_2d_skeleton = false) override {}
++	virtual RID skeleton_allocate() override { return skeleton_owner.allocate_rid(); }
++	virtual void skeleton_initialize(RID p_rid) override { skeleton_owner.initialize_rid(p_rid, DummySkeleton()); }
++	virtual void skeleton_free(RID p_rid) override;
++	virtual void skeleton_allocate_data(RID p_skeleton, int p_bones, bool p_2d_skeleton = false) override;
+ 	virtual void skeleton_set_base_transform_2d(RID p_skeleton, const Transform2D &p_base_transform) override {}
+-	virtual int skeleton_get_bone_count(RID p_skeleton) const override { return 0; }
+-	virtual void skeleton_bone_set_transform(RID p_skeleton, int p_bone, const Transform3D &p_transform) override {}
+-	virtual Transform3D skeleton_bone_get_transform(RID p_skeleton, int p_bone) const override { return Transform3D(); }
++	virtual int skeleton_get_bone_count(RID p_skeleton) const override {
++		DummySkeleton *k = skeleton_owner.get_or_null(p_skeleton);
++		return k ? k->size : 0;
++	}
++	virtual void skeleton_bone_set_transform(RID p_skeleton, int p_bone, const Transform3D &p_transform) override;
++	virtual Transform3D skeleton_bone_get_transform(RID p_skeleton, int p_bone) const override;
+ 	virtual void skeleton_bone_set_transform_2d(RID p_skeleton, int p_bone, const Transform2D &p_transform) override {}
+ 	virtual Transform2D skeleton_bone_get_transform_2d(RID p_skeleton, int p_bone) const override { return Transform2D(); }
+ 
+-	virtual void skeleton_update_dependency(RID p_base, DependencyTracker *p_instance) override {}
++	virtual void skeleton_update_dependency(RID p_base, DependencyTracker *p_instance) override {
++		DummySkeleton *k = skeleton_owner.get_or_null(p_base);
++		if (k) {
++			p_instance->update_dependency(&k->dependency);
++		}
++	}
+ 
+ 	/* OCCLUDER */
+ 
+diff --git a/servers/rendering/dummy/storage/texture_storage.h b/servers/rendering/dummy/storage/texture_storage.h
+index 0be05e0..cd37e6b 100644
+--- a/servers/rendering/dummy/storage/texture_storage.h
++++ b/servers/rendering/dummy/storage/texture_storage.h
+@@ -31,22 +31,56 @@
+ #pragma once
+ 
+ #include "core/templates/rid_owner.h"
++#include "core/io/image.h"
+ #include "servers/rendering/storage/texture_storage.h"
++#include "servers/rendering/storage/utilities.h"
+ 
+ namespace RendererDummy {
+ 
++struct DummyTexture {
++	Ref<Image> image;
++	String path;
++	uint64_t key = 0; // the picture lies elsewhere, under this number
++	RID base; // of a proxy
++	uint32_t version = 0; // goes up with every new picture
++	void *drawn = nullptr; // what a renderer has made of it
++	void *flat = nullptr; // the same for the canvas, in its full size
++	uint32_t drawn_version = 0;
++};
++
++struct DummyDecal {
++	Vector3 size = Vector3(2, 2, 2);
++	RID textures[RSE::DECAL_TEXTURE_MAX];
++	float emission_energy = 1.0;
++	float albedo_mix = 1.0;
++	Color modulate = Color(1, 1, 1);
++	uint32_t cull_mask = 0xFFFFFFFF;
++	float upper_fade = 0.3;
++	float lower_fade = 0.3;
++	float normal_fade = 0.0;
++	bool fades = false;
++	float fade_begin = 40;
++	float fade_length = 10;
++	Dependency dependency;
++};
++
+ class TextureStorage : public RendererTextureStorage {
+ private:
++	mutable RID_Owner<DummyDecal, true> decal_owner;
++
+ 	static inline TextureStorage *singleton = nullptr;
+ 
+-	struct DummyTexture {
+-		Ref<Image> image;
+-	};
+ 	mutable RID_PtrOwner<DummyTexture, true> texture_owner;
+ 
+ public:
+ 	static TextureStorage *get_singleton() { return singleton; }
+ 
++	static inline void (*new_image)(RID p_texture) = nullptr; // a renderer may take the picture out of a texture
++	static inline void (*keep_image)(DummyTexture *p_texture) = nullptr; // at once, when it has a file
++	static inline Ref<Image> (*give_image)(const DummyTexture *p_texture) = nullptr; // and gives it back when somebody asks
++	static inline void (*free_drawn)(DummyTexture *p_texture) = nullptr;
++	static inline bool plain_letters = false; // the pictures of letters are to be small and without smaller copies: the renderer makes its own
++
+ 	TextureStorage() { singleton = this; }
+ 	~TextureStorage() { singleton = nullptr; }
+ 
+@@ -65,6 +99,17 @@ public:
+ 	/* Texture API */
+ 
+ 	bool owns_texture(RID p_rid) { return texture_owner.owns(p_rid); }
++	DummyTexture *get_texture(RID p_rid) const {
++		DummyTexture *t = texture_owner.get_or_null(p_rid);
++		return t && t->base.is_valid() ? texture_owner.get_or_null(t->base) : t;
++	}
++	void _set_image(RID p_rid, const Ref<Image> &p_image) {
++		DummyTexture *t = texture_owner.get_or_null(p_rid);
++		ERR_FAIL_NULL(t);
++		t->image = p_image.is_valid() ? Ref<Image>(p_image->duplicate()) : Ref<Image>();
++		t->key = 0;
++		t->version++;
++	}
+ 
+ 	virtual RID texture_allocate() override {
+ 		DummyTexture *texture = memnew(DummyTexture);
+@@ -76,39 +121,51 @@ public:
+ 		// delete the texture
+ 		DummyTexture *texture = texture_owner.get_or_null(p_rid);
+ 		ERR_FAIL_NULL(texture);
++		if (free_drawn) {
++			free_drawn(texture);
++		}
+ 		texture_owner.free(p_rid);
+ 		memdelete(texture);
+ 	}
+ 
+ 	virtual void texture_2d_initialize(RID p_texture, const Ref<Image> &p_image) override {
+-		DummyTexture *t = texture_owner.get_or_null(p_texture);
+-		ERR_FAIL_NULL(t);
+-		t->image = p_image->duplicate();
++		_set_image(p_texture, p_image);
++		if (new_image) {
++			new_image(p_texture);
++		}
+ 	}
+ 	virtual void texture_2d_layered_initialize(RID p_texture, const Vector<Ref<Image>> &p_layers, RSE::TextureLayeredType p_layered_type) override {}
+ 	virtual void texture_3d_initialize(RID p_texture, Image::Format, int p_width, int p_height, int p_depth, bool p_mipmaps, const Vector<Ref<Image>> &p_data) override {}
+ 	virtual void texture_external_initialize(RID p_texture, int p_width, int p_height, uint64_t p_external_buffer) override {}
+-	virtual void texture_proxy_initialize(RID p_texture, RID p_base) override {} //all slices, then all the mipmaps, must be coherent
++	virtual void texture_proxy_initialize(RID p_texture, RID p_base) override { texture_proxy_update(p_texture, p_base); } //all slices, then all the mipmaps, must be coherent
+ 	virtual void texture_drawable_initialize(RID p_texture, int p_width, int p_height, RSE::TextureDrawableFormat p_format, const Color &p_color, bool p_with_mipmaps) override {}
+ 
+ 	virtual RID texture_create_from_native_handle(RSE::TextureType p_type, Image::Format p_format, uint64_t p_native_handle, int p_width, int p_height, int p_depth, int p_layers = 1, RSE::TextureLayeredType p_layered_type = RSE::TEXTURE_LAYERED_2D_ARRAY) override { return RID(); }
+ 
+-	virtual void texture_2d_update(RID p_texture, const Ref<Image> &p_image, int p_layer = 0) override {}
++	virtual void texture_2d_update(RID p_texture, const Ref<Image> &p_image, int p_layer = 0) override { _set_image(p_texture, p_image); }
+ 	virtual void texture_3d_update(RID p_texture, const Vector<Ref<Image>> &p_data) override {}
+ 	virtual void texture_external_update(RID p_texture, int p_width, int p_height, uint64_t p_external_buffer) override {}
+-	virtual void texture_proxy_update(RID p_proxy, RID p_base) override {}
++	virtual void texture_proxy_update(RID p_proxy, RID p_base) override {
++		DummyTexture *t = texture_owner.get_or_null(p_proxy);
++		ERR_FAIL_NULL(t);
++		t->base = p_base;
++	}
+ 
+ 	virtual void texture_drawable_blit_rect(const TypedArray<RID> &p_textures, const Rect2i &p_rect, RID p_material, const Color &p_modulate, const TypedArray<RID> &p_source_textures, int p_to_mipmap) override {}
+ 
+ 	//these two APIs can be used together or in combination with the others.
+-	virtual void texture_2d_placeholder_initialize(RID p_texture) override {}
++	virtual void texture_2d_placeholder_initialize(RID p_texture) override {
++		Ref<Image> image = Image::create_empty(4, 4, false, Image::FORMAT_RGBA8);
++		image->fill(Color(1, 0, 1, 1));
++		_set_image(p_texture, image);
++	}
+ 	virtual void texture_2d_layered_placeholder_initialize(RID p_texture, RSE::TextureLayeredType p_layered_type) override {}
+ 	virtual void texture_3d_placeholder_initialize(RID p_texture) override {}
+ 
+ 	virtual Ref<Image> texture_2d_get(RID p_texture) const override {
+ 		DummyTexture *t = texture_owner.get_or_null(p_texture);
+ 		ERR_FAIL_NULL_V(t, Ref<Image>());
+-		return t->image;
++		return t->image.is_null() && give_image ? give_image(t) : t->image;
+ 	}
+ 	virtual Ref<Image> texture_2d_layer_get(RID p_texture, int p_layer) const override { return Ref<Image>(); }
+ 	virtual Vector<Ref<Image>> texture_3d_get(RID p_texture) const override { return Vector<Ref<Image>>(); }
+@@ -116,12 +173,32 @@ public:
+ 	virtual void texture_drawable_generate_mipmaps(RID p_texture) override {}
+ 	virtual RID texture_drawable_get_default_material() const override { return RID(); }
+ 
+-	virtual void texture_replace(RID p_texture, RID p_by_texture) override { texture_free(p_by_texture); }
+-	virtual void texture_replace_compatible(RID p_texture, RID p_by_texture) override { texture_free(p_by_texture); }
++	virtual void texture_replace(RID p_texture, RID p_by_texture) override {
++		DummyTexture *t = texture_owner.get_or_null(p_texture), *by = texture_owner.get_or_null(p_by_texture);
++		if (t && by) {
++			t->image = by->image;
++			t->path = by->path;
++			t->key = by->key;
++			t->base = by->base;
++			t->version++;
++		}
++		texture_free(p_by_texture);
++	}
++	virtual void texture_replace_compatible(RID p_texture, RID p_by_texture) override { texture_replace(p_texture, p_by_texture); }
+ 	virtual void texture_set_size_override(RID p_texture, int p_width, int p_height) override {}
+ 
+-	virtual void texture_set_path(RID p_texture, const String &p_path) override {}
+-	virtual String texture_get_path(RID p_texture) const override { return String(); }
++	virtual void texture_set_path(RID p_texture, const String &p_path) override {
++		DummyTexture *t = texture_owner.get_or_null(p_texture);
++		ERR_FAIL_NULL(t);
++		t->path = p_path;
++		if (keep_image) {
++			keep_image(t);
++		}
++	}
++	virtual String texture_get_path(RID p_texture) const override {
++		DummyTexture *t = texture_owner.get_or_null(p_texture);
++		return t ? t->path : String();
++	}
+ 
+ 	virtual Image::Format texture_get_format(RID p_texture) const override { return Image::FORMAT_MAX; }
+ 
+@@ -144,22 +221,60 @@ public:
+ 	virtual void texture_remove_from_area_light_atlas(RID p_texture) override {}
+ 
+ 	/* DECAL API */
+-	virtual RID decal_allocate() override { return RID(); }
+-	virtual void decal_initialize(RID p_rid) override {}
+-	virtual void decal_free(RID p_rid) override {}
+-
+-	virtual void decal_set_size(RID p_decal, const Vector3 &p_size) override {}
+-	virtual void decal_set_texture(RID p_decal, RSE::DecalTexture p_type, RID p_texture) override {}
+-	virtual void decal_set_emission_energy(RID p_decal, float p_energy) override {}
+-	virtual void decal_set_albedo_mix(RID p_decal, float p_mix) override {}
+-	virtual void decal_set_modulate(RID p_decal, const Color &p_modulate) override {}
+-	virtual void decal_set_cull_mask(RID p_decal, uint32_t p_layers) override {}
+-	virtual void decal_set_distance_fade(RID p_decal, bool p_enabled, float p_begin, float p_length) override {}
+-	virtual void decal_set_fade(RID p_decal, float p_above, float p_below) override {}
+-	virtual void decal_set_normal_fade(RID p_decal, float p_fade) override {}
+-
+-	virtual AABB decal_get_aabb(RID p_decal) const override { return AABB(); }
+-	virtual uint32_t decal_get_cull_mask(RID p_decal) const override { return 0; }
++	bool owns_decal(RID p_rid) const { return decal_owner.owns(p_rid); }
++	DummyDecal *get_decal(RID p_rid) const { return decal_owner.get_or_null(p_rid); }
++
++	virtual RID decal_allocate() override { return decal_owner.allocate_rid(); }
++	virtual void decal_initialize(RID p_rid) override { decal_owner.initialize_rid(p_rid, DummyDecal()); }
++	virtual void decal_free(RID p_rid) override {
++		DummyDecal *d = decal_owner.get_or_null(p_rid);
++		ERR_FAIL_NULL(d);
++		d->dependency.deleted_notify(p_rid);
++		decal_owner.free(p_rid);
++	}
++
++	template <typename T>
++	void _set_decal(RID p_decal, T DummyDecal::*p_what, const T &p_value) {
++		DummyDecal *d = decal_owner.get_or_null(p_decal);
++		ERR_FAIL_NULL(d);
++		d->*p_what = p_value;
++	}
++	virtual void decal_set_size(RID p_decal, const Vector3 &p_size) override {
++		DummyDecal *d = decal_owner.get_or_null(p_decal);
++		ERR_FAIL_NULL(d);
++		if (d->size != p_size) {
++			d->size = p_size;
++			d->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_AABB);
++		}
++	}
++	virtual void decal_set_texture(RID p_decal, RSE::DecalTexture p_type, RID p_texture) override {
++		DummyDecal *d = decal_owner.get_or_null(p_decal);
++		ERR_FAIL_NULL(d);
++		d->textures[p_type] = p_texture;
++	}
++	virtual void decal_set_emission_energy(RID p_decal, float p_energy) override { _set_decal(p_decal, &DummyDecal::emission_energy, p_energy); }
++	virtual void decal_set_albedo_mix(RID p_decal, float p_mix) override { _set_decal(p_decal, &DummyDecal::albedo_mix, p_mix); }
++	virtual void decal_set_modulate(RID p_decal, const Color &p_modulate) override { _set_decal(p_decal, &DummyDecal::modulate, p_modulate); }
++	virtual void decal_set_cull_mask(RID p_decal, uint32_t p_layers) override { _set_decal(p_decal, &DummyDecal::cull_mask, p_layers); }
++	virtual void decal_set_distance_fade(RID p_decal, bool p_enabled, float p_begin, float p_length) override {
++		_set_decal(p_decal, &DummyDecal::fades, p_enabled);
++		_set_decal(p_decal, &DummyDecal::fade_begin, p_begin);
++		_set_decal(p_decal, &DummyDecal::fade_length, p_length);
++	}
++	virtual void decal_set_fade(RID p_decal, float p_above, float p_below) override {
++		_set_decal(p_decal, &DummyDecal::upper_fade, p_above);
++		_set_decal(p_decal, &DummyDecal::lower_fade, p_below);
++	}
++	virtual void decal_set_normal_fade(RID p_decal, float p_fade) override { _set_decal(p_decal, &DummyDecal::normal_fade, p_fade); }
++
++	virtual AABB decal_get_aabb(RID p_decal) const override {
++		DummyDecal *d = decal_owner.get_or_null(p_decal);
++		return d ? AABB(-d->size / 2, d->size) : AABB();
++	}
++	virtual uint32_t decal_get_cull_mask(RID p_decal) const override {
++		DummyDecal *d = decal_owner.get_or_null(p_decal);
++		return d ? d->cull_mask : 0;
++	}
+ 
+ 	virtual void texture_add_to_decal_atlas(RID p_texture, bool p_panorama_to_dp = false) override {}
+ 	virtual void texture_remove_from_decal_atlas(RID p_texture, bool p_panorama_to_dp = false) override {}
+diff --git a/servers/rendering/dummy/storage/utilities.cpp b/servers/rendering/dummy/storage/utilities.cpp
+index a4c114c..ba4f2ca 100644
+--- a/servers/rendering/dummy/storage/utilities.cpp
++++ b/servers/rendering/dummy/storage/utilities.cpp
+@@ -46,6 +46,12 @@ RSE::InstanceType Utilities::get_base_type(RID p_rid) const {
+ 		return RSE::INSTANCE_MULTIMESH;
+ 	} else if (RendererDummy::LightStorage::get_singleton()->owns_lightmap(p_rid)) {
+ 		return RSE::INSTANCE_LIGHTMAP;
++	} else if (RendererDummy::LightStorage::get_singleton()->owns_light(p_rid)) {
++		return RSE::INSTANCE_LIGHT;
++	} else if (RendererDummy::LightStorage::get_singleton()->owns_probe(p_rid)) {
++		return RSE::INSTANCE_REFLECTION_PROBE;
++	} else if (RendererDummy::TextureStorage::get_singleton()->owns_decal(p_rid)) {
++		return RSE::INSTANCE_DECAL;
+ 	}
+ 	return RSE::INSTANCE_NONE;
+ }
+@@ -62,6 +68,12 @@ bool Utilities::free(RID p_rid) {
+ 	} else if (RendererDummy::MeshStorage::get_singleton()->owns_multimesh(p_rid)) {
+ 		RendererDummy::MeshStorage::get_singleton()->multimesh_free(p_rid);
+ 		return true;
++	} else if (RendererDummy::MeshStorage::get_singleton()->owns_skeleton(p_rid)) {
++		RendererDummy::MeshStorage::get_singleton()->skeleton_free(p_rid);
++		return true;
++	} else if (RendererDummy::TextureStorage::get_singleton()->owns_decal(p_rid)) {
++		RendererDummy::TextureStorage::get_singleton()->decal_free(p_rid);
++		return true;
+ 	} else if (RendererDummy::MaterialStorage::get_singleton()->owns_shader(p_rid)) {
+ 		RendererDummy::MaterialStorage::get_singleton()->shader_free(p_rid);
+ 		return true;
+@@ -76,6 +88,17 @@ void Utilities::base_update_dependency(RID p_base, DependencyTracker *p_instance
+ 	if (RendererDummy::MeshStorage::get_singleton()->owns_mesh(p_base)) {
+ 		DummyMesh *mesh = RendererDummy::MeshStorage::get_singleton()->get_mesh(p_base);
+ 		p_instance->update_dependency(&mesh->dependency);
++	} else if (DummyMultiMesh *multimesh = RendererDummy::MeshStorage::get_singleton()->get_multimesh(p_base)) {
++		p_instance->update_dependency(&multimesh->dependency);
++		if (DummyMesh *mesh = RendererDummy::MeshStorage::get_singleton()->get_mesh(multimesh->mesh)) {
++			p_instance->update_dependency(&mesh->dependency);
++		}
++	} else if (DummyLight *light = RendererDummy::LightStorage::get_singleton()->get_light(p_base)) {
++		p_instance->update_dependency(&light->dependency);
++	} else if (DummyProbe *probe = RendererDummy::LightStorage::get_singleton()->get_probe(p_base)) {
++		p_instance->update_dependency(&probe->dependency);
++	} else if (DummyDecal *decal = RendererDummy::TextureStorage::get_singleton()->get_decal(p_base)) {
++		p_instance->update_dependency(&decal->dependency);
+ 	}
+ }
+ 
+diff --git a/servers/rendering/renderer_scene_cull.cpp b/servers/rendering/renderer_scene_cull.cpp
+index 1b88799..5bebaac 100644
+--- a/servers/rendering/renderer_scene_cull.cpp
++++ b/servers/rendering/renderer_scene_cull.cpp
+@@ -1231,17 +1231,18 @@ Vector<ObjectID> RendererSceneCull::instances_cull_ray(const Vector3 &p_from, co
+ 	update_dirty_instances(); // check dirty instances before culling
+ 
+ 	struct CullRay {
++		Vector3 from, to;
+ 		Vector<ObjectID> instances;
+ 		_FORCE_INLINE_ bool operator()(void *p_data) {
+ 			Instance *p_instance = (Instance *)p_data;
+-			if (!p_instance->object_id.is_null()) {
++			if (!p_instance->object_id.is_null() && (!ray_meets || ray_meets(p_instance, from, to))) {
+ 				instances.push_back(p_instance->object_id);
+ 			}
+ 			return false;
+ 		}
+ 	};
+ 
+-	CullRay cull_ray;
++	CullRay cull_ray{ p_from, p_to, {} };
+ 	scenario->indexers[Scenario::INDEXER_GEOMETRY].ray_query(p_from, p_to, cull_ray);
+ 	scenario->indexers[Scenario::INDEXER_VOLUMES].ray_query(p_from, p_to, cull_ray);
+ 	return cull_ray.instances;
+@@ -1940,7 +1941,9 @@ void RendererSceneCull::_update_instance(Instance *p_instance) const {
+ 		pair.bvh2 = &p_instance->scenario->indexers[Scenario::INDEXER_VOLUMES];
+ 	}
+ 
+-	pair.pair();
++	if (pairs) {
++		pair.pair();
++	}
+ 
+ 	p_instance->prev_transformed_aabb = p_instance->transformed_aabb;
+ }
+diff --git a/servers/rendering/renderer_scene_cull.h b/servers/rendering/renderer_scene_cull.h
+index 7d33f93..025710b 100644
+--- a/servers/rendering/renderer_scene_cull.h
++++ b/servers/rendering/renderer_scene_cull.h
+@@ -1020,6 +1020,8 @@ public:
+ 	mutable RID_Owner<Instance, true> instance_owner{ 65536, 4194304 };
+ 
+ 	uint32_t geometry_instance_pair_mask = 0; // used in traditional forward, unnecessary on clustered
++	static inline bool pairs = true; // whether the renderer wants to know what lies in whose reach
++	static inline bool (*ray_meets)(const Instance *p_instance, const Vector3 &p_from, const Vector3 &p_to) = nullptr; // asked where a box leaves room for more than the thing
+ 
+ 	LocalVector<Vector2> camera_jitter_array;
+ 	RenderingLightCuller *light_culler = nullptr;

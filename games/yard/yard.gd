@@ -45,6 +45,7 @@ var health := 1.0
 var steps := {}  # what has been done on the way to the next gain, by what it was called when it was wanted (stepped)
 var detours := {}  # what came between without anything having been reached, and what was wanted before it
 var wish := {}  # what was wanted at the last decision, and how far that was
+var wanted := {}  # what is wanted at this decision
 var step_done := 0  # whether a step was done just now
 var steps_done := 0  # how many in this life
 var progress := 0.0  ## share of the whole game done
@@ -102,8 +103,35 @@ func did(what: String) -> void:
 ## Something that matters: a foe, a key, a door, another player. what: good, hurts, use (true or false each), size (Vector3).
 func thing(node: Node3D, kind: String, what := {}) -> void:
 	count += 1
+	if sight:
+		sight.thing(node, kind, what.get("size", Vector3.ONE), what.get("hurts", false))
+	if what.get("hurts", false):
+		for k in ["hearts", "hp", "health"]:
+			if k in node and (node.get(k) is float or node.get(k) is int):
+				foes[node] = {"by": k, "most": 0.001, "had": 0.0, "far": INF}
+				break
 	things.append({"id": count, "node": node, "kind": kind, "good": what.get("good", false), "hurts": what.get("hurts", false), "use": what.get("use", false),
 		"size": what.get("size", Vector3.ONE), "seen": false, "visible": false, "was": node.global_position if node.is_inside_tree() else node.position})
+
+
+## How much health foes have lost since this was asked last, each by its own full measure, as far as one could see it. One that is gone all at once beside the
+## player was struck down.
+func struck() -> float:
+	var sum := 0.0
+	var cam := get_viewport().get_camera_3d()
+	for n in foes.keys():
+		var f: Dictionary = foes[n]
+		var there: bool = is_instance_valid(n) and n.is_inside_tree()
+		var has := maxf(0.0, float(n.get(f.by))) if there else 0.0
+		var far: float = n.global_position.distance_to(me.global_position) if there and is_instance_valid(me) and me.is_inside_tree() else INF
+		if has < f.had and ((far if there else f.far) < 6.0 or far < 40.0 and cam and cam.is_position_in_frustum(n.global_position)):
+			sum += (f.had - has) / f.most
+		f.had = has
+		f.most = maxf(f.most, has)
+		f.far = far
+		if not is_instance_valid(n):
+			foes.erase(n)
+	return sum
 
 
 func forget(node: Node3D) -> void:
@@ -128,6 +156,7 @@ var games := []
 var game: Node3D
 var card := {}  # about()
 var things := []
+var foes := {}  # those whose health one can read -> what it is called there, the most and the last it was, how far off they were
 var spots := {}
 var here := ""
 var now := {"gain": 0.0, "treat": 0.0, "hurt": 0.0, "died": 0}
@@ -137,6 +166,7 @@ var done := {}  # pieces of play that happened in this life
 var low := 0.0  # the deepest place of this layout
 var count := 0
 var life := 0
+var number := 0  # the number this life was laid out from
 var step := 0  # decisions in this life
 var tick := 0
 var lines := []
@@ -156,6 +186,8 @@ var teacher: RefCounted
 var depth: CompositorEffect
 var args := {}
 var solo := {}
+var sight: RefCounted  # what things are called and where they are seen, when somebody wants to learn it (yard/sight.gd)
+var seat: RefCounted  # this game's place among many in lock step (yard/fleet.gd, yard/bought.gd)
 
 
 func _enter_tree() -> void:
@@ -194,7 +226,7 @@ func _ready() -> void:
 	role = args.get("role", "human")
 	games = Array(args.get("games", args.get("game", "")).split(",", false))
 	pad.resize(PAD.size())
-	if DisplayServer.get_name() == "headless":  # what is in sight is the same with and without pictures
+	if DisplayServer.get_name() in ["headless", "soft"]:  # what is in sight is the same with and without pictures
 		var w := get_tree().root
 		w.content_scale_mode = Window.CONTENT_SCALE_MODE_VIEWPORT
 		w.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_IGNORE
@@ -202,7 +234,9 @@ func _ready() -> void:
 	teacher = preload("res://yard/teacher.gd").new(self)
 	if Engine.has_singleton("YardHost"):
 		host = Engine.get_singleton("YardHost")
-	if role != "human":
+	if role in ["fleet", "bought", "again"]:
+		seat = load("res://yard/%s.gd" % role).new(self)
+	elif role != "human":
 		if not host.open(args.get("shm", ""), BLOCK):
 			get_tree().quit(3)
 			return
@@ -226,9 +260,11 @@ func new_life(name_: String, seed_: int) -> void:
 	get_tree().paused = false
 	Engine.time_scale = 1.0
 	press(PackedFloat32Array(range(PAD.size()).map(func(_i): return 0.0)))
+	number = seed_
 	seed(seed_)
 	r.seed = seed_ * 7919 + 13
 	things = []
+	foes = {}
 	spots = {}
 	here = ""
 	me = null
@@ -266,6 +302,8 @@ func new_life(name_: String, seed_: int) -> void:
 	if odd:
 		push_error("about().buttons has names no gamepad has: %s; there are only %s" % [odd, PAD.slice(4)])
 	get_tree().root.add_child(game)
+	if sight:
+		sight.new_life(seed_)
 	var b := RandomNumberGenerator.new()
 	b.seed = seed_ * 104729 + 7
 	game.build(b)
@@ -300,6 +338,9 @@ func _tick() -> void:  # before every node of this physics step
 		new_life(games[0], int(args.get("seed", "1")))
 		tick -= 1  # as in the drawn game, where a life begins at the end of a step
 	if role == "human":
+		return
+	if seat:
+		seat.tick()
 		return
 	tick += 1
 	if tick < EVERY and (game or life > 0):
@@ -485,6 +526,7 @@ func stepped(w: Dictionary) -> int:
 
 
 func measure() -> void:
+	wanted = {}
 	things = things.filter(func(t): return is_instance_valid(t.node) and t.node.is_inside_tree())
 	if not is_instance_valid(me) or not me.is_inside_tree():
 		return
@@ -507,7 +549,8 @@ func measure() -> void:
 			t.visible = t.node.is_visible_in_tree() and sees(cam, t.node.global_position + Vector3(0, 0.5 * t.size.y, 0), t.node)
 			t.seen = t.seen or t.visible
 	_stand()
-	step_done = stepped(want())
+	wanted = want()
+	step_done = stepped(wanted)
 	steps_done += maxi(step_done, 0)
 
 
