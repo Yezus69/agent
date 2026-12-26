@@ -10,7 +10,7 @@ import imageio_ffmpeg
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from reflex.again import H, W, replays
+from reflex.again import replays
 from reflex.yards import ROOT
 
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"

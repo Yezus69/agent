@@ -9,7 +9,7 @@ import copy
 import json
 import os
 import time
-from collections import Counter, deque
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -524,7 +524,6 @@ class Coach:
         big, small = (camera.draw([m], keep=ago)[0] for camera in (self.camera, self.lens))
         with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
             tokens = self.eyes(prepare(torch.from_numpy(np.stack(small)).to(self.dev), SEEN)).last_hidden_state.half().cpu().numpy()
-        have = len(self.label)
         n = len(m["pads"])
         rows = [dict(m, why="echo", name=-1, rgb=a, big=b, tokens=t, pads=m["pads"][:n - (len(small) - 1 - k) * 2]) for k, (a, b, t) in enumerate(zip(small, big, tokens))]
         self.name(rows)

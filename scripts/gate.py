@@ -122,24 +122,6 @@ def run(a):
     deny = dict(d.split("=") for d in a.deny)
     keep = allowed_buttons(game, buttons, a.mask, deny.get(a.arm, "").split(","))
     keep_driver = allowed_buttons(game, buttons, a.mask, deny.get("held_random", "").split(","))
-    replay = None
-    if getattr(a, "shifted_replay", None):
-        from scripts.feedback import Shifted
-        source = Path(a.shifted_replay)
-        original = json.loads((source / "meta.json").read_text())
-        active_hash = hashlib.sha256(Path(a.ckpt).read_bytes()).hexdigest() if a.ckpt else None
-        if original.get("shifted_replay") or original["ckpt_sha256"] != active_hash:
-            sys.exit("use the original closed-loop run and its checkpoint")
-        for key in ("game", "mode", "seed", "ticks", "bodies", "prefix", "start_walk", "arm", "arm_seed"):
-            if original[key] != getattr(a, key):
-                sys.exit(f"replay mismatch for {key}")
-        allowed = [b for b, k in zip(buttons, keep, strict=True) if k]
-        if a.homing or original["homing"] or original["buttons"] != list(buttons) or original["allowed"] != allowed:
-            sys.exit("shifted replay requires ordinary play with matching controllers")
-        replay = Shifted(source / "tape.npz", buttons)
-        replay.reset(n)
-        if replay.pads.shape[0] != T:
-            sys.exit("recorded pad sequence does not match the run length")
     arm, src = load_arm(a.arm, a.ckpt, buttons, keep, a.device, a.arm_seed)
     arm.reset(n)
     hooks = [h for h in ("set_goal", "observe", "warm") if hasattr(arm, h)]
@@ -193,8 +175,6 @@ def run(a):
                 if opening and hasattr(arm, "set_goal"):
                     arm.set_goal(np.roll(goal, a.goal_shift, 0), np.ones(n, bool))
                 pad = arm.act(frames, first | (opening & open_first)) * np.r_[True, keep]
-                if replay is not None:
-                    pad = replay.act(frames, first)
             pad = pad.astype(np.uint8)
             env.send(pad)
             wall[t] = time.perf_counter()
@@ -641,7 +621,6 @@ def main():
     r.add_argument("--ticks", type=int, default=1200)
     r.add_argument("--seed", type=int, required=True)
     r.add_argument("--arm-seed", type=int)
-    r.add_argument("--shifted-replay", help="run the policy for timing but send another body's recorded pads from this run directory")
     r.add_argument("--mode", choices=("lockstep", "rt"), default="lockstep")
     r.add_argument("--mask", choices=("yaml", "none"), default="yaml")
     r.add_argument("--deny", action="append", default=[], help="ARM=BTN,BTN: extra buttons denied to one arm (to replay an old mask)")

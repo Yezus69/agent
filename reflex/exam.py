@@ -35,9 +35,8 @@ def main(a):
     torch.manual_seed(a.seed)
     home = ROOT / "runs/lab/reflex" / a.run
     s = torch.load(home / a.weights, map_location=dev, weights_only=True)
-    lent = any(".lent." in k for k in s["net"])
     pad = game(a.game).pad
-    net = (Grown(pad, lent=lent, finds="things" in s["net"], voice="voice.key.weight" in s["net"]) if "does" in s["net"] else Reflex(pad, s["wide"])).to(dev, memory_format=torch.channels_last).eval()
+    net = (Grown(pad, finds="things" in s["net"], voice="voice.key.weight" in s["net"]) if "does" in s["net"] else Reflex(pad, s["wide"])).to(dev, memory_format=torch.channels_last).eval()
     net.load_state_dict(s["net"])
     if a.slow:
         net.load_state_dict(s["slow"], strict=False)
@@ -58,17 +57,16 @@ def main(a):
     memory, last = torch.zeros(n, net.size, device=dev), torch.zeros(n, len(pad.sizes), dtype=torch.long, device=dev)
     before = torch.zeros(n, H, W, 3, dtype=torch.uint8, device=dev)
 
-    def step(now, before, last, memory, first):
-        parts = (judge.tokens(now)[:, 5:], judge.tokens(before)[:, 5:]) if lent else ()
+    def step(now, before, last, memory):
         with torch.autocast("cuda", torch.bfloat16):
-            seen = net.see(now, before, *parts)
+            seen = net.see(now, before)
             goal = torch.from_numpy(way.goal(np.arange(n))).to(dev) if told else net.say(seen, memory).argmax(-1) if a.alone else torch.zeros(n, dtype=torch.long, device=dev)
             logits, memory = net.step(seen, goal, last, memory)
         heat = np.where(sure[way.star, way.at], a.steady, a.heat).astype(np.float32) if told else np.full(n, a.steady, np.float32)  # where it is sure its hands are steady, elsewhere it tries about
         return pad.draw(logits / torch.from_numpy(heat).to(dev)[:, None]), memory.float(), goal
 
     for _ in range(3):  # wake the card before the clock runs
-        step(before, before, last, memory, True), told and judge.look(before)
+        step(before, before, last, memory), told and judge.look(before)
     save = ladder[a.star].get("save") if told else None  # what the game itself wrote when the star before was taken; none for the whole way from the first power-on
     games = [game(a.game).live(room / f"g{i}", a.seed * 1000 + i, a.card, home / save if save else None) for i in range(n)]
     pipes = [film(f"{a.film}_{i}.mp4", W, H) for i in range(min(n, 12))] if a.film else []
@@ -78,7 +76,7 @@ def main(a):
         g.start()
     for g in games:
         g.ready()
-    rows, late, spent, frame = [[] for _ in range(n)], 0, [], [0] * n
+    rows, late, spent = [[] for _ in range(n)], 0, []
     levels, stars, reached = [[] for _ in range(n)], [-1 if save else 0] * n, [[] for _ in range(n)]
     start = time.perf_counter()
     for t in range(T):
@@ -102,7 +100,7 @@ def main(a):
             for i in np.flatnonzero(way.top >= way.many[way.star]):  # this star is taken and saved: on to the next one, over the second way that leads to it
                 if (new := then[way.star[i] % OVER]) is not None:
                     way.begin(i, OVER + new)
-        act, memory, goal = step(now, before, last, memory, t == 0)
+        act, memory, goal = step(now, before, last, memory)
         press = act.cpu().numpy()
         if a.alone:  # what it told itself
             for i, y in enumerate(goal.tolist()):

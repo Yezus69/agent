@@ -130,7 +130,7 @@ on a perceived mode change and the base player continued. Entry happened several
 The offline memory also fired on one separate exterior frame in the control arm.
 
 Future studies must show that reordering stored contexts preserves the choice of destination.
-The separate experimental selector in `couch/brain/transition_inquiry.py` ranks observed
+The separate experimental selector in `592f3a08:couch/brain/transition_inquiry.py` ranks observed
 hypotheses by the estimated chance of reaching the precursor, what the outcome could enable
 under the request and expected information gain. Unit tests cover reordering, missing support and
 failure feedback. This selector was absent from the trials above.

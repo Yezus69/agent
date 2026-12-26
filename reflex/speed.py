@@ -4,7 +4,6 @@ the same amount of practice, and nobody tells them anything. No coach, no names,
 python -m reflex.speed run CARD FIRST LAST       takes one job after the other off the list until none is left; start one for every free share of the machine
 python -m reflex.speed table [PARTS]              how far whole fresh tries came, after how much practice"""
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path

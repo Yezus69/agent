@@ -75,7 +75,7 @@ listens to words. How much of the gap this makes is not measured.
 | language model's notes in fights (`advise.py`) | **removed** | worse than his own notes |
 | proportional steps, full precision, critic-only start, pull to the childhood, newborn on top | **not merged** (`dose/code_*`) | the two run past 13M fall behind the newborn; the others were stopped before 4M, with nothing but the head start |
 | words corrected from failures, several errands a step, learner for self-given errands | **not merged** (`dose/code_next`) | never tested |
-| DINO eyes beside his own, scouts, learned senses as pay (`--lent --scouts --senses`) | go first next time, then the baseline exam again | no gain by the clock; 0 of 700; never tested |
+| Extra DINO inputs, scouts and learned sensory rewards | Removed after `592f3a08` | No wall-clock gain for extra inputs, 0 of 700 for scouts, sensory rewards untested. The visual judge still uses DINO. |
 | live mind (`together.py`), self-given errands (`deeds.py`) | parked, only as arms of experiment 5 | no gain shown |
 
 ## 5. The baseline

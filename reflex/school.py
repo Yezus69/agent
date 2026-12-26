@@ -479,7 +479,7 @@ class Room:
     @torch.no_grad()
     def act(self, rows):
         """What the card does in a turn. A row for each life: who, round, step, goal, game, place in the ring, whether it begins, lives, was woken, pay, cut short, facts, events, the truth"""
-        a, p, T = self.a, self.paper, self.a.span
+        a, p = self.a, self.paper
         i, r, t, goal, plays, q = rows[:, :6].long().unbind(1)
         starts, live, woke, pay, cut = rows[:, 6:11].unbind(1)
         fact, event, truth, thing = rows[:, 11:].split([5, 6, 96, 1], -1)

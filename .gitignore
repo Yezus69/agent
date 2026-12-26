@@ -21,3 +21,5 @@ extern/*
 .claude/*
 !.claude/settings.json
 /_vizdoom
+/games/.godot/editor/
+/games/.godot/imported/*.md5

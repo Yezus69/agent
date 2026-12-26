@@ -7,7 +7,7 @@ import time
 
 import numpy as np
 
-from reflex.yards import ENDED, HEALTH, ROOT, Yards
+from reflex.yards import ENDED, ROOT, Yards
 
 F = 36
 A, STRIKE, ROLL, SHIELD, HEAVY = 1, 2, 32, 64, 128
@@ -21,8 +21,8 @@ class Rules:
 
     def __call__(self, t):
         f = t[:, F:]
-        mode, blow, since, harm, rest, red, ring = f[:, 0], f[:, 1], f[:, 2], f[:, 3], f[:, 4], f[:, 5], f[:, 20]
-        wind, busy = f[:, 8], f[:, 11] > 0
+        mode, since, harm, rest, red, ring = f[:, 0], f[:, 2], f[:, 3], f[:, 4], f[:, 5], f[:, 20]
+        busy = f[:, 11] > 0
         x, z, wide = f[:, 13], f[:, 15], f[:, 21]
         far = np.hypot(x, z)
         to = np.stack([x, z], 1) / np.maximum(far, 1e-3)[:, None]

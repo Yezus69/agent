@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-from reflex.fleet import GROUPS, HEAD, SLOTS, TICKET
+from reflex.fleet import HEAD, SLOTS, TICKET
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = ROOT / "runs/lab/worlds/20261223/engine/yardgodot_soft"

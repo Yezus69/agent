@@ -37,7 +37,7 @@ class Reflex(nn.Module):
         with torch.no_grad():
             self.choose.bias.copy_(torch.tensor(pad.idle))
 
-    def see(self, now, before, *_):
+    def see(self, now, before):
         """Two pictures a tenth of a second apart, uint8 [n, h, w, 3]"""
         x = torch.cat([now, before], -1).permute(0, 3, 1, 2).to(memory_format=torch.channels_last).float() / 255 - 0.5
         return self.eyes(x)
@@ -72,11 +72,11 @@ class Grown(nn.Module):
     """The body from our own games (body.py) at this pad: the same eyes, memory and hands; the situation to reach and the buttons are words to it.
     Its notebook stays empty here."""
 
-    def __init__(self, pad, does=None, size=512, lent=False, finds=False, voice=False):
+    def __init__(self, pad, does=None, size=512, finds=False, voice=False):
         """does: what each of the 14 buttons means, [B, WORDS]; finds: it looks for the thing that is named; voice: it can tell itself where to go next"""
         super().__init__()
         self.pad = pad
-        self.body, self.size, self.lent, self.finds = Body(0, 96, size, lent=lent, finds=finds), size, lent, finds
+        self.body, self.size, self.finds = Body(0, 96, size, finds=finds), size, finds
         self.register_buffer("does", torch.zeros(B, WORDS) if does is None else does)
         self.register_buffer("names", torch.zeros(NAMES, WORDS))  # what each situation is called
         if finds:
@@ -96,10 +96,8 @@ class Grown(nn.Module):
         keys = seen[:, self.size:].unflatten(1, (self.body.find.KEY, -1))
         return 1 - self.body.find.score(keys, things.expand(len(seen), -1, -1)).softmax(-1)[..., -1]
 
-    def see(self, now, before, parts=None, parts_before=None):
-        """parts: what DINO makes of the two pictures, for a body with lent eyes"""
+    def see(self, now, before):
         seen, maps = self.body.eyes.look(now, before)
-        seen = seen + self.body.lent(parts, parts_before) if self.lent else seen
         return torch.cat([seen, self.body.find.keys(maps).flatten(1)], -1) if self.finds else seen  # where a thing is depends on the goal
 
     def step(self, seen, goal, last, memory):

@@ -25,12 +25,11 @@ from reflex.fleet import LONGEST, shares
 from reflex.games import game
 from reflex.net import NAMES, Grown, Reflex
 from reflex.sense import Judge
-from reflex.warm import PARTS, Warmer
+from reflex.warm import Warmer
 from reflex.words import Words
 
 ROOT = Path(__file__).resolve().parents[1]
 LOOK, AHEAD, NEXT, STEPS, STARS = 8, 6, 3, 128, 120  # how many steps on may be left out; how many are expected; STEPS: more than any way can have
-SCOUT = 1.6  # scouts are sent to steps that not even one in five makes
 SURE, LOST = 0.3, 3.0  # a step that three of four fresh tries make once they come there (-log of their share); one that hardly one in twenty makes
 RARE = 6.0  # so much a moment counts in which he goes over from one star to the next: there are few of them
 POINTS = 40  # a whole game is worth so many points of its own score
@@ -163,7 +162,7 @@ class Card:
         torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
         self.home, self.pad = Path(a.home), game(a.game).pad
         self.rng = np.random.default_rng(a.seed * 100 + rank)
-        n, m = a.games, a.games // a.groups
+        n = a.games
         drive, boot, play = shares(rank, len(a.cards), a.cores, a.first)
         os.sched_setaffinity(0, drive)
         self.fleet = game(a.game).fleet(n, f"/dev/shm/reflex_{a.name}_{rank}", groups=a.groups, seed=a.seed * 100 + rank, wide=len(play), boot=boot, play=play,
@@ -236,14 +235,6 @@ class Card:
                            was=torch.zeros(T + 1, n, sum(self.pad.sizes), device=self.dev),
                            told=torch.zeros(T + 1, n, dtype=torch.long, device=self.dev),
                            **{k: torch.zeros(T + 1, n, device=self.dev) for k in ("logp", "value", "pay", "end", "on", "first", "again", "hold", "heat", "live", "pick")}) for _ in range(2)]
-        for roll in self.rolls if a.lent else []:
-            roll["parts"] = torch.zeros(T + 2, n, PARTS, 384, dtype=torch.half, device=self.dev)
-        self.nerves = self.body(a.senses, finds=True).to(self.dev, memory_format=torch.channels_last).requires_grad_(False).eval() if a.senses else None
-        self.nerve, self.felt = torch.zeros(n, self.net.size, device=self.dev), torch.zeros(5, device=self.dev)
-        self.likes, self.sense = torch.tensor([-0.1, 0.1, 0.05, 0.1, -0.2], device=self.dev), torch.compile(self._feel)  # hurt, a step forward, something small and good, a foe struck, a life lost
-        # Habit keeps the player from finding what is new: he goes where it has always paid. Where he never gets through, a few lives are played by the body as it
-        # came out of its school. Nothing is learned from its pads as such; but a life in which it finds the way is a life of his own, to be lived again and practised
-        self.youth = self.body(a.scouts, finds=True).to(self.dev, memory_format=torch.channels_last).requires_grad_(False).eval() if a.scouts else None
         # In a game that nobody explains to him he tries deeds, not movements of the thumb: every few seconds he gives himself an errand (take: egg), mostly about
         # something he sees, and does it with what he can. The score teaches him which errand helps when, and to do it better
         self.deeds, self.deed, self.due = slice(1 + POINTS, 1 + POINTS + a.deeds), np.ones(n, np.int64), np.zeros(n, np.int64)
@@ -255,10 +246,6 @@ class Card:
         self.alone, self.silent = np.zeros(n, bool), []  # lives in which nobody tells him where to go; what became of them
         self.alone[:int(n * a.silent) if a.voice and not a.deeds else 0] = True
         self.alone = self.alone.reshape(a.groups, -1, order="F").reshape(-1)  # in every group as many, its first
-        self.scout, self.young, self.guess = np.zeros(n, bool), torch.zeros(n, self.net.size, device=self.dev), torch.compile(self._young)
-        for m in self.fleet.groups if a.scouts else []:
-            self.scout[m.stop - a.many:m.stop] = True
-        self.errand, self.scouted = {}, defaultdict(lambda: [0, 0])  # which step a scout looks for; of each step how often it was found, and in how many tries
         self.see = torch.compile(self._choose)
         self.back = torch.compile(self._loss)
         self.ended, self.found, self.stats, self.dull, self.most, self.reviewed = [], [], {}, 0.0, 1, 0
@@ -272,13 +259,9 @@ class Card:
         if not a.grown:
             return Reflex(self.pad, a.wide)
         self.words = Words("cpu")
-        return self.body(a.grown, lent=a.lent, finds=a.wishes or a.deeds > 0, voice=a.voice > 0)
-
-    def body(self, run, **parts):
-        """The body as it came out of its school, with the words of this pad; run "zero": new born"""
-        net = Grown(self.pad, self.words.say([self.pad.meant.get(b, "") for b in range(14)]), **parts)
-        if run != "zero":
-            path = ROOT / "runs/lab/reflex" / run
+        net = Grown(self.pad, self.words.say([self.pad.meant.get(b, "") for b in range(14)]), finds=a.wishes or a.deeds > 0, voice=a.voice > 0)
+        if a.grown != "zero":
+            path = ROOT / "runs/lab/reflex" / a.grown
             net.body.load_state_dict(torch.load(path if path.suffix == ".pt" else path / "last.pt", map_location="cpu", weights_only=True)["net"], strict=False)
         return net
 
@@ -288,19 +271,19 @@ class Card:
         if self.a.grown and path.exists():
             names, wishes = json.loads(path.read_text()), self.home / "wishes.json"
             wishes = json.loads(wishes.read_text())[:len(names)] if wishes.exists() else []
-            for net, told in ((self.net, self.net.finds), (self.master, self.net.finds), (self.nerves, True), (self.youth, True)):
+            said = list(itertools.zip_longest(names, wishes if self.net.finds else [], fillvalue=""))
+            for net in (self.net, self.master):
                 if net is not None:
-                    said = [(n, w) for n, w in itertools.zip_longest(names, wishes if told else [], fillvalue="")]
                     net.names[:len(names)] = self.words.say([w or f"go: {n.replace('_', ' ')}" for n, w in said]).to(self.dev)
                     if net.finds:
                         net.things[:len(names)] = self.words.say([w.partition(": ")[2] for _, w in said]).to(self.dev)
 
     # ---------------------------------------------------------------- playing
     @torch.no_grad()
-    def _choose(self, now, before, told, last, memory, clock, lore, heat, alone, pick, *parts):
+    def _choose(self, now, before, told, last, memory, clock, lore, heat, alone, pick):
         sight, chance = None, 0.0
         with torch.autocast("cuda", torch.bfloat16):
-            seen = self.net.see(now, before, *parts)
+            seen = self.net.see(now, before)
             if self.a.deeds:
                 sight = 3 * self.net.sight(seen, self.net.things[self.deeds]).float()
                 says = (self.net.say(seen, memory)[:, self.deeds] + sight).log_softmax(-1)
@@ -311,17 +294,11 @@ class Card:
             logits, memory = self.net.step(seen, goal, last, memory)
             value = self.net.value(memory, told if self.a.deeds else goal, clock)  # what the moment is worth before he chooses, or no choice would ever be better than another
             # what the master would do who is told: from that he who is told nothing learns too
-            was, lore = self.master.step(self.master.see(now, before, *parts), told, last, lore) if self.master is not None else (logits, lore)
+            was, lore = self.master.step(self.master.see(now, before), told, last, lore) if self.master is not None else (logits, lore)
         logits = logits.float() / heat[:, None]
         act = self.pad.draw(logits)
         logp, _, _ = self.pad.weigh(logits, act, last)
         return act, logp + chance, value.float() * self.scale_t, memory.float(), was.float(), lore.float(), goal, sight
-
-    @torch.no_grad()
-    def _young(self, now, before, goal, last, memory):
-        with torch.autocast("cuda", torch.bfloat16):
-            logits, memory = self.youth.step(self.youth.see(now, before), goal, last, memory)
-        return self.pad.draw(logits.float()), memory.float()
 
     def refresh(self):
         self.judge.refresh()
@@ -339,7 +316,7 @@ class Card:
                     self.common[star] = 0
             self.hold_on()
             self.plan()
-            self.trial, self.errand = {}, {}  # the steps have other numbers now
+            self.trial = {}  # the steps have other numbers now
             for q in range(self.a.games):
                 self.warm.forget(q)
             new += 1
@@ -396,8 +373,7 @@ class Card:
         way.since[i] += on
         way.age[i] += on
         s = slice((t + k * a.span) % LOOK, None, LOOK)
-        every = self.judge.tokens(now) if a.lent else None
-        name, guess, new, tokens = self.judge.look(now[s], torch.from_numpy(way.expect(i[s])).to(self.dev), every[s] if a.lent else None)
+        name, guess, new, tokens = self.judge.look(now[s], torch.from_numpy(way.expect(i[s])).to(self.dev))
         name = np.where(on[s], name.cpu().numpy(), -1)
         if a.score:
             done = np.rint(f.done(m)[s] * POINTS).astype(int)
@@ -424,18 +400,14 @@ class Card:
             self.note(i[s], on[s], name, gain, guess, new, tokens, now[s])
         for j in np.flatnonzero(gone):
             q = i[j]
-            if q in self.errand:
-                k, key = self.errand.pop(q)
-                self.scouted[key][0] += int(way.top[q] > k)
-                self.scouted[key][1] += 1
-            elif q in self.trial:
+            if q in self.trial:
                 k, key, b = self.trial.pop(q)
                 odds, tries = self.odds[key] if b >= 0 else self.first.setdefault(key, np.array([[0.5], [0.0]]))
                 tries[b] += 1
                 odds[b] += ((way.top[q] > k) - odds[b]) / min(tries[b] + 1, 40)
             elif self.until[q] == self.born[q] and self.alone[q]:
                 self.silent.append((int(way.star[q]), bool(won[j])))
-            elif self.until[q] == self.born[q] and not self.scout[q]:  # a whole try, from the beginning of its way
+            elif self.until[q] == self.born[q]:  # a whole try, from the beginning of its way
                 self.finish(q, won[j])
             if (n := int(f.slot["stars"][q])) > max(self.owned[q], self.most):  # for the examiner alone: the first life with so many stars
                 self.most = n
@@ -453,10 +425,7 @@ class Card:
         live = on & ~gone
         starts = T(first & live)
         roll["rgb"][t + 1, m] = now
-        before, parts = torch.where(starts[:, None, None, None], now, roll["rgb"][t, m]), ()
-        if a.lent:
-            roll["parts"][t + 1, m] = parts = every[:, 5:].half()
-            parts = parts, torch.where(starts[:, None, None], parts, roll["parts"][t, m])
+        before = torch.where(starts[:, None, None, None], now, roll["rgb"][t, m])
         at = self.length[i]
         again, alone = live & (at < self.until[i]), live & (at == self.until[i]) & (at > 0)
         pick, goal = np.zeros(len(i), bool), way.goal(i)
@@ -473,19 +442,13 @@ class Card:
             roll["memory"][m] = memory
         # where most tries succeed the hands are steady, where they fail he tries about, and wildly where nobody ever gets through
         heat = T(np.array([self.a.steady if x < SURE else 1.5 if x > LOST else 1.0 for x in (self.need.get(y, 1.0) for y in self.step(i))], np.float32))
-        act, logp, value, after, was, lore, own_goal, sight = self.see(now, before, goal, last, memory, clock, self.lore[m] * fade[:, None], heat, T(self.alone[i]), T(pick & ~again), *parts)
-        if self.youth is not None:
-            some = slice(m.stop - a.many, m.stop)
-            young, self.young[some] = self.guess(now[-a.many:], before[-a.many:], goal[-a.many:], last[-a.many:], self.young[some] * fade[-a.many:, None])
-            act = torch.cat([act[:-a.many], young])
-        own = ~self.scout[i]  # what he did himself: from this alone he learns
+        act, logp, value, after, was, lore, own_goal, sight = self.see(now, before, goal, last, memory, clock, self.lore[m] * fade[:, None], heat, T(self.alone[i]), T(pick & ~again))
         way.since[i[alone]] = a.patience - self.grace[i[alone]]  # from here on it plays by itself, and not for long if nothing comes of it
         if again.any():
             act = torch.where(T(again)[:, None], T(self.pad.unpack(self.script[i, np.minimum(at, LONGEST - 1)])).to(act.dtype), act)
-        pay += self.feel(m, now, before, goal, last, starts) * live
         self.memory[m], self.last[m], self.lore[m] = after, act, lore
-        hold = live & ~again & own & self.able[way.star[i], np.minimum(way.at[i], STEPS - 1)]
-        for key, x in dict(act=act, last=last, goal=own_goal, told=goal, live=T(live & own), clock=clock, logp=logp, value=value, first=starts, on=T((live & ~again & own) * np.where((way.star[i] >= OVER) & (way.at[i] < way.own[way.star[i]]), RARE, 1.0)), again=T(again & own & (at >= self.since[i])),
+        hold = live & ~again & self.able[way.star[i], np.minimum(way.at[i], STEPS - 1)]
+        for key, x in dict(act=act, last=last, goal=own_goal, told=goal, live=T(live), clock=clock, logp=logp, value=value, first=starts, on=T((live & ~again) * np.where((way.star[i] >= OVER) & (way.at[i] < way.own[way.star[i]]), RARE, 1.0)), again=T(again & (at >= self.since[i])),
                            was=was, hold=T(hold), heat=heat).items():
             roll[key][t, m] = x.to(roll[key].dtype)
         roll["pay"][t, m], roll["end"][t, m] = T(pay) + a.gamma * value * T(cut.astype(np.float32)), T(end.astype(np.float32))
@@ -520,29 +483,13 @@ class Card:
         self.played += int(live.sum())
         self.spent += np.bincount(way.star[i[live]], minlength=STARS)
 
-    def feel(self, m, now, before, goal, last, starts):
-        """Pay for what just happened, by the senses of a childhood (--senses): pain, a blow that landed, something good. They are frozen, with a memory of their own"""
-        if self.nerves is None:
-            return 0.0
-        felt, self.nerve[m] = self.sense(now, before, goal, last, self.nerve[m] * (~starts)[:, None])
-        self.felt = 0.999 * self.felt + 0.001 * felt.mean(0)
-        return (felt @ self.likes).cpu().numpy()
-
-    @torch.no_grad()
-    def _feel(self, now, before, goal, last, memory):
-        with torch.autocast("cuda", torch.bfloat16):
-            _, memory = self.nerves.step(self.nerves.see(now, before), goal, last, memory)
-            h = self.nerves.body.settle(memory)
-            felt = torch.cat([self.nerves.body.feel(h)[:, :1], self.nerves.body.notice(h)], -1)
-        return felt.float().sigmoid(), memory.float()
-
     def hung(self, q):
         """The game itself hung in this life and was started again, with a blank save. The life is kept, to look for the mistake"""
         folder = self.home / "hung"
         folder.mkdir(exist_ok=True)
         torch.save(dict(star=int(self.way.star[q]), save=self.saved[q], late=int(self.fleet.slot["late"][q]), pads=self.log[q, :self.length[q]].copy(), **self.birth[q]), folder / f"{time.time_ns()}.pt")
         self.warm.forget(q)
-        self.trial.pop(q, None), self.errand.pop(q, None)
+        self.trial.pop(q, None)
         self.on[q], self.until[q], self.had[q], self.skip[q], self.aim[q], self.next[q], self.saved[q] = False, 0, -1, 0, STEPS, 0, None
 
     def finish(self, q, won):
@@ -556,7 +503,7 @@ class Card:
             folder.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(self.fleet.saved(q), folder / f"{star}_{self.rank}_{q}.bin")
         then = [OVER + k for k, before in enumerate(way.after[:OVER]) if before == star and way.known[OVER + k]]
-        if self.until[q] != self.born[q] or q in self.trial or self.scout[q] or not then or r.random() < 0.5 or way.age[q] > LONGEST // 2:
+        if self.until[q] != self.born[q] or q in self.trial or not then or r.random() < 0.5 or way.age[q] > LONGEST // 2:
             return False
         self.finish(q, True) if not self.alone[q] else self.silent.append((int(way.star[q]), True))
         self.remember(q)
@@ -593,7 +540,7 @@ class Card:
         """A life is over: is it one of the best, further than most come?"""
         place = {y: k for k, y in enumerate(self.way.keys[self.way.star[q]])}
         far = max((k for y, k in ((y, place.get(y, -1)) for y in self.when[q])), default=-1)
-        if self.until[q] == self.born[q] and not self.scout[q] and not self.alone[q] and self.way.top[q] <= self.aim[q] and self.length[q] > self.born[q] + 50:  # whole tries for the coach's eyes
+        if self.until[q] == self.born[q] and not self.alone[q] and self.way.top[q] <= self.aim[q] and self.length[q] > self.born[q] + 50:  # whole tries for the coach's eyes
             self.whole.append(self.life(q, far=far))
             self.news.append(self.whole[-1])
         if far >= max(self.common[self.way.star[q]], self.way.star[q] < OVER) and far > self.had[q]:
@@ -617,25 +564,17 @@ class Card:
         f, r = self.fleet, self.rng
         self.until[q], self.had[q], self.skip[q], self.aim[q] = 0, -1, 0, STEPS
         star, warm, relive = r.choice(len(self.share_of), p=self.share_of / self.share_of.sum()), WARM, self.tasks and r.random() < self.a.relive
-        lost = [y for y in self.fails if self.need.get(y[1], 1.0) > SCOUT] if self.scout[q] else []
-        if relive or star >= OVER or lost:
+        if relive or star >= OVER:
             open_ = [rows for k, rows in enumerate(self.tops) if rows and rows[0]["far"] + 1 < self.way.end[k]]
-            if lost and not (open_ and r.random() < 0.5):  # a scout goes on where the player hardly ever gets through
-                k, y = lost[r.integers(len(lost))]
-                x, t = self.fails[k, y][r.integers(len(self.fails[k, y]))]
-                until = since = min(t + int(r.integers(30)), len(x["pads"]) - 1)
-                self.errand[q], self.grace[q] = (k, y), self.a.patience // 2
-            elif not relive and not self.scout[q]:  # a whole try from where the star before was taken
+            if not relive:  # a whole try from where the star before was taken
                 x = self.crossings[star][r.integers(len(self.crossings[star]))]
                 until = since = x["born"]
                 self.grace[q] = self.a.patience
-            elif open_ and (self.scout[q] or r.random() < 0.3):  # nobody has come to the end yet: on from where the best have come to
+            elif open_ and r.random() < 0.3:  # nobody has come to the end yet: on from where the best have come to
                 rows = open_[r.integers(len(open_))]
                 x = rows[min(int(r.exponential(8)), len(rows) - 1)]
-                k, until, since = self.worth(x)
+                _, until, since = self.worth(x)
                 self.grace[q] = self.a.patience // 2
-                if self.scout[q] and k + 1 < len(self.way.keys[x["star"]]):
-                    self.errand[q] = k + 1, self.way.keys[x["star"]][k + 1]
             elif self.fails and r.random() < 0.3:  # where another try failed lately, from the moment of its last success; its mistakes are not copied
                 steps = list(self.fails)
                 need = np.array([0.02 + self.lack(y) for _, y in steps]) ** 2
@@ -655,7 +594,7 @@ class Card:
                 x, start, at, since = self.tasks[k, y, b][r.integers(len(self.tasks[k, y, b]))]
                 until = max(at - int(r.integers(GAPS[b], GAPS[b + 1])), start)
                 self.trial[q], self.grace[q] = (k, y, b), min(at - until + 100, self.a.patience)
-            if self.scout[q] or self.alone[q]:  # how he fares says nothing about the player who is told
+            if self.alone[q]:  # how he fares says nothing about the player who is told
                 self.trial.pop(q, None)
             if q in self.trial and (self.trial[q][0] < self.common[x["star"]] or r.random() < 0.75):
                 self.aim[q] = self.trial[q][0]  # made is made: it stops there, and the next try begins
@@ -807,13 +746,12 @@ class Card:
         self.dull = fresh[-24] if len(fresh) >= 24 else 0.0
 
     # ---------------------------------------------------------------- learning
-    def _loss(self, rgb, first, goal, told, live, last, memory, clock, act, logp0, adv, ret, on, value0, again, was, hold, heat, pick, sight=None, parts=None):
+    def _loss(self, rgb, first, goal, told, live, last, memory, clock, act, logp0, adv, ret, on, value0, again, was, hold, heat, pick, sight=None):
         T, n = first.shape
         now = rgb[1:]
         before = torch.where(first[..., None, None, None] > 0, now, rgb[:-1])
         with torch.autocast("cuda", torch.bfloat16):
-            lent = () if parts is None else (parts[1:].flatten(0, 1), torch.where(first[..., None, None] > 0, parts[1:], parts[:-1]).flatten(0, 1))
-            seen = self.net.see(now.flatten(0, 1), before.flatten(0, 1), *lent).view(T, n, -1)
+            seen = self.net.see(now.flatten(0, 1), before.flatten(0, 1)).view(T, n, -1)
             outs, mems, begun = [], [], []
             for t in range(T):
                 memory = memory * (1 - first[t, :, None])
@@ -884,8 +822,7 @@ class Card:
                     c = order[(step * a.pieces // a.steps + p) * size:][:size]
                     loss, stat = self.back(roll["rgb"][:T + 1, c], roll["first"][:T, c], roll["goal"][:T, c], roll["told"][:T, c], roll["live"][:T, c], roll["last"][:T, c], roll["memory"][c],
                                            roll["clock"][:T, c], roll["act"][:T, c], roll["logp"][:T, c], adv[:, c], ret[:, c], on[:, c], value0[:, c], roll["again"][:T, c],
-                                           roll["was"][:T, c], roll["hold"][:T, c], roll["heat"][:T, c], roll["pick"][:T, c], roll["sight"][:T, c] if a.deeds else None,
-                                           roll["parts"][:T + 1, c] if a.lent else None)
+                                           roll["was"][:T, c], roll["hold"][:T, c], roll["heat"][:T, c], roll["pick"][:T, c], roll["sight"][:T, c] if a.deeds else None)
                     (loss / (a.pieces // a.steps)).backward()
                     sums.append(stat)
                     yield
@@ -930,8 +867,6 @@ class Card:
             roll, old = self.rolls[k % 2], self.rolls[(k + 1) % 2]
             old_end = (old["pay"], old["end"])
             roll["rgb"][0] = old["rgb"][a.span]
-            if a.lent:
-                roll["parts"][0] = old["parts"][a.span]
             for t in range(a.span):
                 for g in range(a.groups):
                     self.turn(g, t, roll, k)
@@ -1020,10 +955,6 @@ class Card:
         elif self.a.voice:  # the whole tries in which nobody told him where to go: how many for each star, and how many came to its end
             row["agree"], self.agree = round(float(self.agree[0] / max(self.agree[1], 1)), 3), np.zeros(2)
             row["silent"] = {star: [len(x), sum(x)] for star in sorted({s for s, _ in silent}) if (x := [w for s, w in silent if s == star])}
-        if self.scouted:
-            row["scouts"] = {int(y): x for y, x in self.scouted.items()}  # the step, how often a scout found it, in how many tries (of this card)
-        if self.nerves is not None:
-            row["felt"] = [round(1000 * float(x), 2) for x in self.felt]  # in a thousand moments: hurt, a step forward, something good, a foe struck, a life lost
         row["spent"] = [round(int(k) * dist.get_world_size() / 1e6, 2) for k in self.spent[:self.way.stars]]  # million decisions
         row["best"] = [[int(self.common[star]), rows[0]["far"] + 1, len(rows)] for star, rows in enumerate(self.tops) if rows]
         with open(self.home / "learn.jsonl", "a") as f:
@@ -1055,14 +986,10 @@ if __name__ == "__main__":
         p.add_argument(f"--{key}", type=float, default=x)
     p.add_argument("--cards", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--collect", action="store_true")
-    p.add_argument("--lent", action="store_true", help="the body has DINO's eyes beside its own")
     p.add_argument("--wishes", action="store_true", help="a grown body is told an errand (take: yellow star) where it otherwise hears the name of the next place")
     p.add_argument("--grown", default="", help="the body from our own games: zero, or the run it practised in")
     p.add_argument("--score", action="store_true", help="nobody tells him anything: no coach, no names, no way; he is paid as the game's own score rises. Only for our own games")
     p.add_argument("--deeds", action="store_true", help="with --score: he gives himself errands out of deeds.json and learns which one helps when")
-    p.add_argument("--senses", default="", help="the run in our own games whose senses pay for pain and success")
-    p.add_argument("--scouts", default="", help="the run in our own games whose body plays a few lives where the player never gets through")
-    p.add_argument("--many", type=int, default=64, help="so many scouts among the games of each group")
     p.add_argument("--first", type=int, default=0, help="the first of its processors")
     a = p.parse_args()
     a.home = str(ROOT / "runs/lab/reflex" / a.name)

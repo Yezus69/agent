@@ -96,30 +96,12 @@ class Find(nn.Module):
         return self.use(told) * (words != 0).any(-1, keepdim=True)
 
 
-class Lent(nn.Module):
-    """What DINOv3, frozen, makes of the picture and of the one before, patch by patch: what things look like need not be learned anew in every
-    game, only where they matter"""
-    GRID = (7, 10)
-
-    def __init__(self, size, wide=64):
-        super().__init__()
-        self.part = nn.Sequential(nn.LayerNorm(384), nn.Linear(384, wide))
-        self.net = nn.Sequential(nn.Conv2d(2 * wide, 128, 3, 1, 1), nn.ReLU(), Block(128), nn.ReLU(), nn.Flatten(), nn.Linear(128 * self.GRID[0] * self.GRID[1], size),
-                                 nn.LayerNorm(size), nn.ReLU())
-
-    def forward(self, now, before):
-        """[n, patches, 384] each"""
-        return self.net(torch.cat([self.part(now.float()), self.part(before.float())], -1).transpose(1, 2).unflatten(2, self.GRID))
-
-
 class Body(nn.Module):
-    def __init__(self, facts, truth, size=512, read=128, lent=False, finds=False):
-        """facts: how many numbers it sees in place of pictures (0: it has eyes); truth: how many numbers the critic sees; lent: it has DINO's eyes beside its own;
+    def __init__(self, facts, truth, size=512, read=128, finds=False):
+        """facts: how many numbers it sees in place of pictures (0: it has eyes); truth: how many numbers the critic sees;
         finds: it can look for what words name, and notices more of what happens"""
         super().__init__()
         self.size = size
-        if lent:
-            self.lent = Lent(size)
         self.eyes = nn.Sequential(nn.Linear(facts, size), nn.LayerNorm(size), nn.ReLU(), nn.Linear(size, size), nn.ReLU()) if facts else Eyes(size)
         self.goal, self.last = nn.Linear(WORDS, 64), nn.Linear(S + L + B, 64)
         self.memory, self.settle = nn.GRUCell(size + 128, size), nn.LayerNorm(size)
